@@ -236,24 +236,7 @@ function render() {
       })
       .join("")}</div>` +
     heading("Team", stamp(r.paused ? "paused" : r.status)) +
-    `<div class="map"><svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M25 16H75V83H25V16M25 50H75M25 16L75 83" fill="none" stroke="#516578" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>${["director", "auditor", "thinking", "consolidator", "harness", "worker"].map(roleCard).join("")}
- ${[
-   ["auditor", "director", 50, 16],
-   ["director", "thinking", 25, 33],
-   ["thinking", "consolidator", 50, 50],
-   ["worker", "director", 50, 57],
-   ["worker", "consolidator", 75, 67],
-   ["harness", "worker", 50, 84],
- ]
-   .map(([a, b, x, y]) =>
-     pick(
-       "↔",
-       "pair:" + a + ":" + b,
-       "edge",
-       `style="left:${x}%;top:${y}%" title="${esc(spec[a].label + " ↔ " + spec[b].label)}"`,
-     ),
-   )
-   .join("")}</div>`;
+    renderTeamMap();
   const panel = $("#inspector"),
     scroll = panel.scrollTop,
     query = $("#q")?.value;
@@ -261,9 +244,8 @@ function render() {
   panel.scrollTop = scroll;
   if (selection === "search") search(query);
 }
-function roleCard(key) {
-  const member = spec[key],
-    statuses = (r.statuses || []).filter((s) => s.role === key);
+function roleState(key) {
+  const statuses = (r.statuses || []).filter((s) => s.role === key);
   const latest =
     statuses.find((x) => ["running", "blocked", "waiting"].includes(x.state)) ||
     statuses.at(-1);
@@ -280,19 +262,78 @@ function roleCard(key) {
         latest?.state ||
         states.find((s) => s === "passed") ||
         "idle";
+  return { state, statuses, latest };
+}
+function renderTeamMap() {
+  const rs = Object.fromEntries(
+    ["director", "auditor", "thinking", "consolidator", "harness", "worker"].map(
+      (k) => [k, roleState(k)],
+    ),
+  );
+  const links = [
+    { a: "director", b: "auditor", x: 50, y: 16, d: "M 32 16 L 68 16" },
+    { a: "director", b: "thinking", x: 25, y: 33, d: "M 25 26 L 25 41" },
+    { a: "thinking", b: "consolidator", x: 50, y: 50, d: "M 32 50 L 68 50" },
+    { a: "auditor", b: "consolidator", x: 75, y: 33, d: "M 75 26 L 75 41" },
+    { a: "consolidator", b: "worker", x: 75, y: 67, d: "M 75 59 L 75 74" },
+    { a: "harness", b: "worker", x: 50, y: 84, d: "M 32 84 L 68 84" },
+  ];
+  const wireClass = (a, b) => {
+    if (r.paused) return "";
+    const sa = rs[a].state,
+      sb = rs[b].state;
+    if (sa === "running" || sb === "running") return "active";
+    if (
+      ["waiting_human", "pending review", "blocked"].includes(sa) ||
+      ["waiting_human", "pending review", "blocked"].includes(sb)
+    )
+      return "warn";
+    return "";
+  };
+  return `<div class="map"><svg class="map-wires" viewBox="0 0 100 100" preserveAspectRatio="none">${links
+    .map(
+      (l) =>
+        `<path class="wire ${wireClass(l.a, l.b)}" d="${l.d}" vector-effect="non-scaling-stroke"/>`,
+    )
+    .join("")}</svg>${["director", "auditor", "thinking", "consolidator", "harness", "worker"].map((k) => roleCard(k, rs[k])).join("")}
+ ${links
+   .map((l) => {
+     const wc = wireClass(l.a, l.b);
+     return pick(
+       wc === "active" ? "● ↔" : "↔",
+       "pair:" + l.a + ":" + l.b,
+       "edge" + (wc === "active" ? " flowing" : wc === "warn" ? " warn" : ""),
+       `style="left:${l.x}%;top:${l.y}%" title="${esc(spec[l.a].label + " ↔ " + spec[l.b].label)}"`,
+     );
+   })
+   .join("")}</div>`;
+}
+function roleCard(key, info = roleState(key)) {
+  const member = spec[key],
+    { state, statuses, latest } = info;
+  const cssState = state.replaceAll(" ", "-");
+  const statusBadge =
+    state === "running"
+      ? `<span class="role-status-pill mint"><span class="role-spinner" aria-hidden="true"></span>Working</span>`
+      : stamp(state === "unknown" ? "on request" : state);
+  const workLines = statuses
+    .filter(
+      (x) =>
+        x === latest || ["running", "waiting", "blocked"].includes(x.state),
+    )
+    .slice(0, 2);
+  const workHtml = workLines.length
+    ? workLines
+        .map(
+          (x) =>
+            `<p class="role-work">${workLines.length > 1 ? esc(x.model) + " · " : ""}${esc(x.text)}</p>`,
+        )
+        .join("")
+    : `<p class="role-work" style="color:var(--muted)">${esc(member.summary?.slice(0, 92) || "Standby")}</p>`;
   return pick(
-    `<div class="row">${stamp(state === "unknown" ? "on request" : state)}<small>${esc(latest?.model || member.model)}</small></div><b>${esc(member.label)}</b>${statuses
-      .filter(
-        (x) =>
-          x === latest || ["running", "waiting", "blocked"].includes(x.state),
-      )
-      .map(
-        (x) =>
-          `<p>${statuses.length > 1 ? esc(x.model) + " · " : ""}${esc(x.text)}</p>`,
-      )
-      .join("")}`,
+    `<div class="row">${statusBadge}<small>${esc(latest?.model || member.model)}</small></div><b>${esc(member.label)}</b>${workHtml}`,
     key,
-    "role",
+    `role st-${cssState}`,
   );
 }
 function timeline(keys) {
@@ -633,25 +674,27 @@ function criterion() {
   );
 }
 function think() {
-  const fallbackHref = toT3Href(
+  const directHref = toT3Href(
     r.thinkingThreads?.[0]?.link ||
-      r.nodes?.design?.threads?.[0]?.link ||
       r.context?.controlThreadLink ||
+      r.nodes?.design?.threads?.[0]?.link ||
       r.nodes?.evaluator?.threads?.[0]?.link,
   );
+  if (directHref) {
+    window.location.href = directHref;
+    notice("Opening thread in T3 Code…");
+    return;
+  }
   ask(
-    "Explore an idea in T3 Code",
-    `<p class="small">Launches a read-only Thinking Partner thread in T3 Code and opens it directly.</p>` +
+    "Explore an idea",
+    `<p class="small">Launches a read-only Thinking Partner thread to explore a topic or limitation.</p>` +
       field("topic", "Topic or question") +
-      field("contextNotes", "Starting context", true) +
-      (fallbackHref
-        ? `<p class="small">Or jump into an existing thread: <a href="${esc(fallbackHref)}">Open in T3 Code ↗</a></p>`
-        : ""),
+      field("contextNotes", "Starting context", true),
     async (d) => {
       const id = r.id;
       const res = await api("runs/" + encodeURIComponent(id) + "/think", d);
       await load(id);
-      const href = toT3Href(res.thread?.link) || fallbackHref;
+      const href = toT3Href(res.thread?.link);
       if (href) {
         window.location.href = href;
         notice("Opened Thinking Partner thread in T3 Code.");
