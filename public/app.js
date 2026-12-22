@@ -12,6 +12,7 @@ let cfg,
   tpl,
   guard,
   selection = "history",
+  navLayer = "detail",
   seq = 0,
   actions = [],
   timer;
@@ -146,51 +147,65 @@ function render() {
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
  ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
  ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
+ ${btn("+ Explore idea", think)}
  ${btn("+ New run", newRun, "primary")}`;
   $("#runs").onchange = (e) => {
     selection = "history";
+    navLayer = "detail";
     load(e.target.value).catch(report);
   };
   const sum = r.teamSummary;
   $("#now").innerHTML =
-    `<div class="grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Team focus"} · ${esc(tpl.name)}</div>
+    `<div class="now-copy grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Team focus"} · ${esc(tpl.name)}</div>
  <h1>${esc(sum?.headline || (r.summarizerRunning ? "Generating agent updates…" : r.summaryError ? "Local summaries unavailable" : "Waiting for agent updates"))}</h1>
  <small>${esc(r.summaryError || [sum ? time(sum.at) : "", cfg.config.summaryModel, r.summarizerRunning ? "Updating…" : r.summaryPending ? "Update pending" : ""].filter(Boolean).join("  ·  "))}</small></div>
- ${btn("Refresh", () => post("summarize", { force: true }), "", r.summarizerRunning ? "disabled" : "")}
- ${pick("Status history", "history")}${waiting ? pick("Review now", "gate", "primary") : ""}`;
+ <div class="now-actions">${btn("Refresh", () => post("summarize", { force: true }), "", r.summarizerRunning ? "disabled" : "")}
+ ${pick("Status history", "history")}${waiting ? pick("Review now", "gate", "primary") : ""}</div>`;
   $("#goals").innerHTML =
-    heading(
-      "Goals",
-      btn("+", criterion, "flat", 'aria-label="Add criterion"'),
-    ) +
-    list
-      .map((x) =>
-        x.id !== r.id
-          ? `<div class="row" style="gap:4px;align-items:stretch">${btn(
-              esc(x.title),
-              () => {
-                selection = "history";
-                return load(x.id);
-              },
-              "block flat grow",
-            )}${btn("×", () => deleteGoal(x), "flat", `aria-label="Delete ${esc(x.title)}" title="Delete goal"`)}</div>`
-          : `<div class="block" style="background:#1b2929"><div class="heading"><h3>${esc(r.title)}</h3>${btn("×", () => deleteGoal(r), "flat", 'aria-label="Delete current goal" title="Delete goal"')}</div><p class="small">${esc(r.goal)}</p>
- ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven</div>` +
-            r.traceability
-              .map((t, i) =>
-                pick(
-                  stamp(t.status) + "<br>" + esc(t.title),
-                  "criterion:" + i,
-                  "block flat",
-                ),
-              )
-              .join(""),
-      )
-      .join("") +
-    "<hr>" +
-    pick("Stop conditions", "guard", "block flat") +
-    pick("Checkpoints", "checkpoints", "block flat") +
-    btn("+ Explore an idea", think, "block flat");
+    navLayer === "goals"
+      ? `<div class="nav-layer-goals">${heading(
+          "Goals",
+          btn("+ New", newRun, "flat", 'aria-label="New goal"'),
+        )}${list
+          .map(
+            (x) =>
+              `<div class="row" style="gap:4px;align-items:stretch">${btn(
+                `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">${x.traceabilityCount ? esc(x.traceabilityCount) : ""} ›</span></span>`,
+                () => {
+                  selection = "history";
+                  navLayer = "detail";
+                  return load(x.id);
+                },
+                "block flat grow" + (x.id === r.id ? " current" : ""),
+              )}${btn("×", () => deleteGoal(x), "flat", `aria-label="Delete ${esc(x.title)}" title="Delete goal"`)}</div>`,
+          )
+          .join("")}</div>`
+      : `<div class="nav-layer-detail"><div class="heading" style="margin-bottom:10px">${btn(
+          "← All goals",
+          () => {
+            navLayer = "goals";
+            render();
+          },
+          "flat nav-back",
+        )}${btn("×", () => deleteGoal(r), "flat", 'aria-label="Delete current goal" title="Delete goal"')}</div>
+ <div class="block" style="background:#1b2929"><h3>${esc(r.title)}</h3><p class="small">${esc(r.goal)}</p>
+ ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven</div>
+ <hr>
+ ${heading("Success criteria", btn("+", criterion, "flat", 'aria-label="Add criterion"'))}
+ ${
+   r.traceability
+     .map((t, i) =>
+       pick(
+         stamp(t.status) + "<br>" + esc(t.title),
+         "criterion:" + i,
+         "block flat",
+       ),
+     )
+     .join("") || '<p class="small">No criteria linked yet.</p>'
+ }
+ <hr>
+ ${pick("Stop conditions", "guard", "block flat")}
+ ${pick("Checkpoints", "checkpoints", "block flat")}</div>`;
   $("#stage").innerHTML =
     (r.paused
       ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
@@ -293,17 +308,33 @@ function timeline(keys) {
       .join("") || "<p>No saved updates yet.</p>"
   );
 }
-function link(url) {
-  if (!url) return "";
-  const m = url.match(/^t3-thread:\/\/v2\/([^/]+)\/(.+)$/);
-  if (m)
-    url =
+function toT3Href(raw) {
+  if (!raw) return "";
+  const str = String(raw).trim();
+  const md = str.match(/\((t3-thread:\/\/v2\/([^/]+)\/([^)]+))\)/);
+  if (md)
+    return (
       "t3code://threads/" +
-      encodeURIComponent(m[1]) +
+      encodeURIComponent(md[2]) +
       "/" +
-      encodeURIComponent(m[2]);
-  return /^(https?:|t3code:)\/\//.test(url)
-    ? `<a href="${esc(url)}" rel="noreferrer" target="_blank">Open thread ↗</a>`
+      encodeURIComponent(md[3])
+    );
+  const direct = str.match(/^t3-thread:\/\/v2\/([^/]+)\/(.+)$/);
+  if (direct)
+    return (
+      "t3code://threads/" +
+      encodeURIComponent(direct[1]) +
+      "/" +
+      encodeURIComponent(direct[2])
+    );
+  const mdCode = str.match(/\((t3code:\/\/[^)]+)\)/);
+  if (mdCode) return mdCode[1];
+  return /^(https?:|t3code:)\/\//.test(str) ? str : "";
+}
+function link(url) {
+  const href = toT3Href(url);
+  return href
+    ? `<a href="${esc(href)}" rel="noreferrer" target="_blank">Open thread ↗</a>`
     : "";
 }
 const details = (label, data) =>
@@ -602,10 +633,32 @@ function criterion() {
   );
 }
 function think() {
+  const fallbackHref = toT3Href(
+    r.thinkingThreads?.[0]?.link ||
+      r.nodes?.design?.threads?.[0]?.link ||
+      r.context?.controlThreadLink ||
+      r.nodes?.evaluator?.threads?.[0]?.link,
+  );
   ask(
-    "Explore an idea",
-    field("topic", "Question") + field("contextNotes", "Context", true),
-    (d) => post("think", d),
+    "Explore an idea in T3 Code",
+    `<p class="small">Launches a read-only Thinking Partner thread in T3 Code and opens it directly.</p>` +
+      field("topic", "Topic or question") +
+      field("contextNotes", "Starting context", true) +
+      (fallbackHref
+        ? `<p class="small">Or jump into an existing thread: <a href="${esc(fallbackHref)}">Open in T3 Code ↗</a></p>`
+        : ""),
+    async (d) => {
+      const id = r.id;
+      const res = await api("runs/" + encodeURIComponent(id) + "/think", d);
+      await load(id);
+      const href = toT3Href(res.thread?.link) || fallbackHref;
+      if (href) {
+        window.location.href = href;
+        notice("Opened Thinking Partner thread in T3 Code.");
+      } else {
+        notice("Thinking Partner thread queued.");
+      }
+    },
   );
 }
 async function mitigate(x) {

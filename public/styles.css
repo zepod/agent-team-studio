@@ -127,18 +127,63 @@ button:disabled {
   outline-offset: 2px;
 }
 #now {
-  padding: 16px 24px;
-  gap: 18px;
+  padding: 14px 24px;
+  gap: 20px;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(100deg, #152723, #131b20 68%);
+  justify-content: space-between;
   flex-wrap: wrap;
 }
+#now .now-copy {
+  max-width: 68ch;
+  min-width: 260px;
+}
 #now h1 {
-  font-size: clamp(17px, 1.3vw, 23px);
-  line-height: 1.35;
-  font-weight: 550;
-  letter-spacing: -0.35px;
-  margin: 3px 0;
+  font-size: 16.5px;
+  line-height: 1.45;
+  font-weight: 560;
+  letter-spacing: -0.25px;
+  margin: 4px 0 5px;
+  text-wrap: pretty;
+}
+#now .now-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+@keyframes slideInRight {
+  from { opacity: 0; transform: translateX(10px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes slideInLeft {
+  from { opacity: 0; transform: translateX(-10px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.nav-layer-detail { animation: slideInRight 0.14s ease-out; }
+.nav-layer-goals { animation: slideInLeft 0.14s ease-out; }
+.nav-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 8px;
+}
+.nav-back:hover { color: #ebeff5; }
+.goal-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.goal-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
 }
 .grow {
   flex: 1;
