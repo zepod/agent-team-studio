@@ -113,7 +113,11 @@ export function createServer({
     watchTimer = setTimeout(() => {
       try {
         const full = path.join(runsDir, filename);
-        if (!fs.existsSync(full)) return;
+        if (!fs.existsSync(full)) {
+          const id = filename.slice(0, -5);
+          if (engine.runs.delete(id)) broadcast("run:update", { id, deleted: true });
+          return;
+        }
         const diskRun = JSON.parse(fs.readFileSync(full, "utf8"));
         if (!diskRun?.id) return;
         const memRun = engine.getRun(diskRun.id);
@@ -260,6 +264,10 @@ export function createServer({
             stopGuard: engine.getStopGuardMetrics(run),
             workspaceLock: engine.workspaceLock.status(),
           });
+        }
+
+        if (req.method === "DELETE" && !sub) {
+          return sendJson(res, 200, { ok: true, ...engine.deleteRun(runId) });
         }
 
         if (req.method === "POST" && sub === "start") {

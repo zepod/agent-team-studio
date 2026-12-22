@@ -1757,6 +1757,23 @@ export class StudioEngine extends EventEmitter {
     return this.runs.get(runId) || null;
   }
 
+  deleteRun(runId) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (this.activeExecutions.has(runId)) {
+      throw new Error("Cannot delete a goal while it is actively executing. Pause it first.");
+    }
+    if (this.attachedMonitors.has(runId)) {
+      clearInterval(this.attachedMonitors.get(runId));
+      this.attachedMonitors.delete(runId);
+    }
+    this.runs.delete(runId);
+    const file = path.join(this.runsDir, runId + ".json");
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    this.emit("run:update", { id: runId, deleted: true });
+    return { deleted: true, id: runId };
+  }
+
   summarizeRun(run) {
     return {
       id: run.id,

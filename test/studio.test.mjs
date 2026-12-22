@@ -160,5 +160,22 @@ test("HTTP accepts local JSON and rejects cross-origin changes", async (t) => {
     403,
   );
   assert.equal((await fetch(url, req)).status, 201);
+  const created = await (await fetch(url, req)).json();
+  const delUrl =
+    "http://127.0.0.1:" +
+    server.address().port +
+    "/api/runs/" +
+    created.run.id;
+  assert.equal(
+    (
+      await fetch(delUrl, {
+        method: "DELETE",
+        headers: { origin: "https://example.org" },
+      })
+    ).status,
+    403,
+  );
+  assert.equal((await fetch(delUrl, { method: "DELETE" })).status, 200);
+  assert.equal(engine.getRun(created.run.id), null);
   await new Promise((resolve) => server.close(resolve));
 });

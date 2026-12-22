@@ -327,6 +327,17 @@ const TOOLS = [
       required: ["checkpointIndex"],
     },
   },
+  {
+    name: "studio_delete_run",
+    description: "Delete an old goal/run and its saved run file from Studio.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+      },
+      required: ["runId"],
+    },
+  },
 ];
 
 async function tryHttp(method, endpoint, body = null) {
@@ -500,6 +511,16 @@ export async function handleToolCall(name, args = {}) {
         ? httpRes.data.action
         : createLocalEngine().popWebhookAction(),
     };
+  }
+
+  if (name === "studio_delete_run") {
+    if (!args.runId) throw new Error("runId is required to delete a goal.");
+    const httpRes = await tryHttp(
+      "DELETE",
+      `/api/runs/${encodeURIComponent(args.runId)}`,
+    );
+    if (httpRes.liveServer) return { ok: true, uiUrl: API_BASE, ...httpRes.data };
+    return { ok: true, uiUrl: API_BASE, ...createLocalEngine().deleteRun(args.runId) };
   }
 
   const runId = await resolveTargetRunId(args.runId);

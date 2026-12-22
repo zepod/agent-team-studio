@@ -67,20 +67,34 @@ function notice(msg) {
   clearTimeout(timer);
   timer = setTimeout(() => (el.hidden = true), 5500);
 }
-async function api(path, body) {
+async function api(path, body, method) {
   const res = await fetch(
     "/api/" + path,
-    body
-      ? {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        }
-      : {},
+    method
+      ? { method }
+      : body
+        ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }
+        : {},
   );
   const data = await res.json();
   if (!res.ok) throw Error(data.error || res.status);
   return data;
+}
+async function deleteGoal(item) {
+  if (
+    !confirm(
+      `Delete goal "${item.title}"? This removes its saved run file and status history.`,
+    )
+  )
+    return;
+  await api("runs/" + encodeURIComponent(item.id), null, "DELETE");
+  notice(`Deleted "${item.title}"`);
+  if (r?.id === item.id) selection = "history";
+  await load(r?.id === item.id ? undefined : r?.id);
 }
 async function load(id = r?.id) {
   const n = ++seq;
@@ -152,15 +166,15 @@ function render() {
     list
       .map((x) =>
         x.id !== r.id
-          ? btn(
+          ? `<div class="row" style="gap:4px;align-items:stretch">${btn(
               esc(x.title),
               () => {
                 selection = "history";
                 return load(x.id);
               },
-              "block flat",
-            )
-          : `<div class="block" style="background:#1b2929"><h3>${esc(r.title)}</h3><p class="small">${esc(r.goal)}</p>
+              "block flat grow",
+            )}${btn("×", () => deleteGoal(x), "flat", `aria-label="Delete ${esc(x.title)}" title="Delete goal"`)}</div>`
+          : `<div class="block" style="background:#1b2929"><div class="heading"><h3>${esc(r.title)}</h3>${btn("×", () => deleteGoal(r), "flat", 'aria-label="Delete current goal" title="Delete goal"')}</div><p class="small">${esc(r.goal)}</p>
  ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven</div>` +
             r.traceability
               .map((t, i) =>
