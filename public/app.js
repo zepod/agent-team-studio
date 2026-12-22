@@ -1,0 +1,700 @@
+const $ = (s) => document.querySelector(s),
+  esc = (x) =>
+    String(x ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+let cfg,
+  r,
+  list,
+  spec,
+  tpl,
+  guard,
+  selection = "history",
+  seq = 0,
+  actions = [],
+  timer;
+const lanes = {
+  active: "Active",
+  next: "Up next",
+  deferred: "Deferred",
+  done: "Done",
+};
+const steps = {
+  director: ["gate_design", "gate_review"],
+  thinking: ["design"],
+  consolidator: ["contract", "architect", "evaluator"],
+  worker: ["loops", "delivery"],
+  harness: ["det_gate"],
+  auditor: [],
+};
+const time = (s) =>
+  new Date(s).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+const btn = (html, fn, cls = "", attrs = "") =>
+  `<button type="button" class="${cls}" data-a="${actions.push(fn) - 1}" ${attrs}>${html}</button>`;
+const pick = (label, key, cls = "", attrs = "") =>
+  btn(
+    label,
+    () => select(key),
+    cls + (key === selection ? " current" : ""),
+    attrs,
+  );
+const options = (items, selected) =>
+  items
+    .map(
+      ([v, l]) =>
+        `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(l)}</option>`,
+    )
+    .join("");
+const heading = (name, action = "") =>
+  `<div class="heading"><h2>${esc(name)}</h2>${action}</div>`;
+const stamp = (s) =>
+  `<small class="dot ${esc(s)}">${esc(s?.replaceAll("_", " "))}</small>`;
+const choices = (items, selected, fn) =>
+  `<div class="row">${Object.entries(items)
+    .map(([v, l]) => btn(esc(l), () => fn(v), v === selected ? "current" : ""))
+    .join("")}</div>`;
+function notice(msg) {
+  let el = $("[role=alert]");
+  el.hidden = false;
+  el.textContent = msg;
+  clearTimeout(timer);
+  timer = setTimeout(() => (el.hidden = true), 5500);
+}
+async function api(path, body) {
+  const res = await fetch(
+    "/api/" + path,
+    body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  const data = await res.json();
+  if (!res.ok) throw Error(data.error || res.status);
+  return data;
+}
+async function load(id = r?.id) {
+  const n = ++seq;
+  const { runs } = await api("runs");
+  if (n !== seq) return;
+  if (!runs.length) {
+    const demo = await api("runs/demo", {});
+    return load(demo.run.id);
+  }
+  if (!runs.some((x) => x.id === id)) id = runs[0].id;
+  const data = await api("runs/" + id);
+  if (n !== seq) return;
+  list = runs;
+  r = data.run;
+  guard = data.stopGuard;
+  localStorage.setItem("studio.run", id);
+  tpl = cfg.templates[r.templateId] || cfg.templates[cfg.defaultTemplate];
+  spec =
+    cfg.teamSpecsByTemplate[tpl.id][r.profile] ||
+    cfg.teamSpecsByTemplate[tpl.id].lean;
+  render();
+}
+async function post(path, body = {}) {
+  const id = r.id;
+  const result = await api("runs/" + id + "/" + path, body);
+  if (result.error) notice(result.error);
+  if (path === "pause" && r.mode === "live")
+    notice(
+      result.liveDispatched
+        ? "Interruption requested. Confirm external threads have stopped."
+        : "Workflow paused. External threads may still run.",
+    );
+  if (id === r.id) await load(id);
+}
+function select(key) {
+  selection = key;
+  render();
+  $("#inspector").scrollTop = 0;
+  if (innerWidth <= 850) $("#inspector").scrollIntoView();
+}
+function render() {
+  actions = [];
+  const waiting = r.status === "waiting_human" && !r.paused;
+  const risks = r.risks.filter((x) => x.status !== "resolved");
+  $("#bar").innerHTML = `<select aria-label="Workspace run" id="runs">${options(
+    list.map((x) => [x.id, x.title]),
+    r.id,
+  )}</select>
+ ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
+ ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
+ ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
+ ${btn("+ New run", newRun, "primary")}`;
+  $("#runs").onchange = (e) => {
+    selection = "history";
+    load(e.target.value).catch(report);
+  };
+  const sum = r.teamSummary;
+  $("#now").innerHTML =
+    `<div class="grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Team focus"} · ${esc(tpl.name)}</div>
+ <h1>${esc(sum?.headline || (r.summarizerRunning ? "Generating agent updates…" : r.summaryError ? "Local summaries unavailable" : "Waiting for agent updates"))}</h1>
+ <small>${esc(r.summaryError || [sum ? time(sum.at) : "", cfg.config.summaryModel, r.summarizerRunning ? "Updating…" : r.summaryPending ? "Update pending" : ""].filter(Boolean).join("  ·  "))}</small></div>
+ ${btn("Refresh", () => post("summarize", { force: true }), "", r.summarizerRunning ? "disabled" : "")}
+ ${pick("Status history", "history")}${waiting ? pick("Review now", "gate", "primary") : ""}`;
+  $("#goals").innerHTML =
+    heading(
+      "Goals",
+      btn("+", criterion, "flat", 'aria-label="Add criterion"'),
+    ) +
+    list
+      .map((x) =>
+        x.id !== r.id
+          ? btn(
+              esc(x.title),
+              () => {
+                selection = "history";
+                return load(x.id);
+              },
+              "block flat",
+            )
+          : `<div class="block" style="background:#1b2929"><h3>${esc(r.title)}</h3><p class="small">${esc(r.goal)}</p>
+ ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven</div>` +
+            r.traceability
+              .map((t, i) =>
+                pick(
+                  stamp(t.status) + "<br>" + esc(t.title),
+                  "criterion:" + i,
+                  "block flat",
+                ),
+              )
+              .join(""),
+      )
+      .join("") +
+    "<hr>" +
+    pick("Stop conditions", "guard", "block flat") +
+    pick("Checkpoints", "checkpoints", "block flat") +
+    btn("+ Explore an idea", think, "block flat");
+  $("#stage").innerHTML =
+    (r.paused
+      ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
+      : "") +
+    (r.status === "failed"
+      ? `<p class="failed">${esc(r.nodes[r.currentNode]?.error || "Execution failed")}</p>`
+      : "") +
+    heading(
+      "Roadmap",
+      `<div class="row">${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
+    ) +
+    `<div class="board">${Object.entries(lanes)
+      .map(([k, label], i) => {
+        const cards = r.backlog.filter((b) => b.bucket === k);
+        return `<section class="lane" data-lane="${k}"><div class="heading"><h3 class="dot ${["blue", "", "warn", "mint"][i]}">${label} <small>${cards.length}</small></h3>${btn("+", () => task(k), "flat", 'aria-label="Add to ' + label + '"')}</div>
+ ${cards
+   .map((b) => {
+     const checks = b.acceptanceCriteria || [],
+       pass = checks.filter((c) => c.status === "passed").length;
+     return pick(
+       `<span>${esc(b.title)}</span><small>${esc(b.owner)}<b class="${checks.some((c) => c.status === "failed") ? "failed" : "mint"}">${checks.length ? pass + " / " + checks.length : ""}</b></small>${checks.length ? `<progress value="${pass}" max="${checks.length}"></progress>` : ""}`,
+       "task:" + b.id,
+       "block task",
+       'draggable="true" data-id="' + esc(b.id) + '"',
+     );
+   })
+   .join("")}</section>`;
+      })
+      .join("")}</div>` +
+    heading("Team", stamp(r.paused ? "paused" : r.status)) +
+    `<div class="map"><svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M25 16H75V83H25V16M25 50H75M25 16L75 83" fill="none" stroke="#516578" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>${["director", "auditor", "thinking", "consolidator", "harness", "worker"].map(roleCard).join("")}
+ ${[
+   ["auditor", "director", 50, 16],
+   ["director", "thinking", 25, 33],
+   ["thinking", "consolidator", 50, 50],
+   ["worker", "director", 50, 57],
+   ["worker", "consolidator", 75, 67],
+   ["harness", "worker", 50, 84],
+ ]
+   .map(([a, b, x, y]) =>
+     pick(
+       "↔",
+       "pair:" + a + ":" + b,
+       "edge",
+       `style="left:${x}%;top:${y}%" title="${esc(spec[a].label + " ↔ " + spec[b].label)}"`,
+     ),
+   )
+   .join("")}</div>`;
+  const panel = $("#inspector"),
+    scroll = panel.scrollTop,
+    query = $("#q")?.value;
+  panel.innerHTML = inspect();
+  panel.scrollTop = scroll;
+  if (selection === "search") search(query);
+}
+function roleCard(key) {
+  const member = spec[key],
+    statuses = (r.statuses || []).filter((s) => s.role === key);
+  const latest =
+    statuses.find((x) => ["running", "blocked", "waiting"].includes(x.state)) ||
+    statuses.at(-1);
+  const states = steps[key].map((k) => r.nodes[k].status);
+  const state = r.paused
+    ? "paused"
+    : key === "auditor"
+      ? r.auditorRunning
+        ? "running"
+        : r.healthStatus
+      : states.find((s) =>
+          ["running", "waiting_human", "failed"].includes(s),
+        ) ||
+        latest?.state ||
+        states.find((s) => s === "passed") ||
+        "idle";
+  return pick(
+    `<div class="row">${stamp(state === "unknown" ? "on request" : state)}<small>${esc(latest?.model || member.model)}</small></div><b>${esc(member.label)}</b>${statuses
+      .filter(
+        (x) =>
+          x === latest || ["running", "waiting", "blocked"].includes(x.state),
+      )
+      .map(
+        (x) =>
+          `<p>${statuses.length > 1 ? esc(x.model) + " · " : ""}${esc(x.text)}</p>`,
+      )
+      .join("")}`,
+    key,
+    "role",
+  );
+}
+function timeline(keys) {
+  const rows = (r.statusHistory || []).filter(
+    (x) => !keys || keys.includes(x.role),
+  );
+  return (
+    rows
+      .map(
+        (x) =>
+          `<article class="event ${esc(x.role)}"><h3>${esc(spec[x.role]?.label || "Team")}</h3><time>${time(x.at)} · ${esc(x.model || x.by) + (x.key?.startsWith("agent:") ? " · " + esc(x.key.slice(6)) : "")}</time><p>${esc(x.text)}</p></article>`,
+      )
+      .join("") || "<p>No saved updates yet.</p>"
+  );
+}
+function link(url) {
+  if (!url) return "";
+  const m = url.match(/^t3-thread:\/\/v2\/([^/]+)\/(.+)$/);
+  if (m)
+    url =
+      "t3code://threads/" +
+      encodeURIComponent(m[1]) +
+      "/" +
+      encodeURIComponent(m[2]);
+  return /^(https?:|t3code:)\/\//.test(url)
+    ? `<a href="${esc(url)}" rel="noreferrer" target="_blank">Open thread ↗</a>`
+    : "";
+}
+const details = (label, data) =>
+  data
+    ? `<details><summary>${esc(label)}</summary><pre>${esc(JSON.stringify(data, null, 2))}</pre></details>`
+    : "";
+function inspect() {
+  const [kind, id, other] = selection.split(":");
+  if (kind === "history" || kind === "pair")
+    return (
+      heading(kind === "pair" ? "Shared activity" : "Status history") +
+      (kind === "history"
+        ? `<small>Newest first · Up to 500 updates</small>`
+        : `<p>${esc(spec[id].label)} ↔ ${esc(spec[other].label)}</p>`) +
+      "<hr>" +
+      timeline(kind === "pair" ? [id, other] : null)
+    );
+  if (kind === "search")
+    return (
+      heading("Find anything") +
+      '<input id="q" placeholder="Search roles, tasks, checks…" aria-label="Search"><div id="results"></div>'
+    );
+  if (kind === "guard")
+    return (
+      heading("Stop conditions") +
+      `<p>${guard.steersUsed} of ${guard.steersMax} steers</p><p>${Math.round(guard.minutesUsed)} of ${guard.minutesMax} active minutes</p><p>${esc(r.stopReason?.detail)}</p>` +
+      btn(
+        tpl.humanReviewAction || "Freeze for review",
+        () => post("freeze-review"),
+        "block",
+      ) +
+      btn(
+        "Extend by 10 steers and 60 min · Resume",
+        () => post("extend-budget"),
+        "block",
+      )
+    );
+  if (kind === "checkpoints")
+    return (
+      heading("Checkpoints") +
+      "<p>Rewind restores workflow state. Files and external threads stay unchanged.</p>" +
+      r.history
+        .map((h) =>
+          btn(
+            esc(h.label) + "<br>" + time(h.at),
+            () => {
+              if (
+                confirm(
+                  "Restore this checkpoint and discard later workflow checkpoints?",
+                )
+              )
+                return post("rewind", { checkpointIndex: h.index });
+            },
+            "block",
+            r.paused ? "" : "disabled",
+          ),
+        )
+        .join("") +
+      (r.paused ? "" : "<small>Pause before rewinding.</small>")
+    );
+  if (kind === "gate" && r.status !== "waiting_human")
+    return heading("Decision recorded") + timeline();
+  if (kind === "gate") {
+    const design = r.currentNode === "gate_design";
+    return (
+      heading(design ? "Approve brief" : tpl.humanReviewLabel) +
+      `<pre>${esc(JSON.stringify(design ? r.context.contract : r.context.deliveryResult, null, 2))}</pre>` +
+      btn(
+        design ? "Approve" : "Accept",
+        () => post("gate", { action: design ? "approve" : "accept" }),
+        "primary",
+      ) +
+      btn("Request changes", () =>
+        ask("Request changes", field("notes", "Feedback"), (data) =>
+          post("gate", { action: design ? "revise" : "feedback", ...data }),
+        ),
+      )
+    );
+  }
+  if (kind === "risks")
+    return (
+      heading("Risk register", btn("+ Risk", risk)) +
+      r.risks
+        .map(
+          (x) =>
+            `<hr><h3>${esc(x.title)}</h3><small>${esc(x.severity)} · ${esc(x.owner)}</small><p>${esc(x.detail)}</p>` +
+            choices(
+              {
+                open: "Open",
+                investigating: "Investigate",
+                mitigating: "Mitigate",
+                resolved: "Resolved",
+              },
+              x.status,
+              (status) =>
+                ask(
+                  "Update risk",
+                  field("resolutionNote", "Evidence or next step"),
+                  (data) => post("risks", { ...x, status, ...data }),
+                ),
+            ) +
+            (x.history || [])
+              .map(
+                (h) =>
+                  `<p class="small">${time(h.at)} · ${esc(h.status)}<br>${esc(h.note)}</p>`,
+              )
+              .join("") +
+            (x.linkedTaskId
+              ? pick("View linked task", "task:" + x.linkedTaskId)
+              : btn("Create mitigation task", () => mitigate(x))),
+        )
+        .join("")
+    );
+  if (kind === "criterion") {
+    const c = r.traceability[id];
+    if (!c) return "";
+    return (
+      heading(c.title) +
+      `<p>${esc(c.rule)}</p><h3>Success check</h3><p>${esc(c.check)}</p>` +
+      choices(
+        { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
+        c.status,
+        (status) => post("link-thread", { ...c, status }),
+      ) +
+      "<hr>" +
+      link(c.link)
+    );
+  }
+  if (kind === "task") {
+    const b = r.backlog.find((x) => "task:" + x.id === selection);
+    if (!b) return "Task unavailable";
+    return (
+      heading(b.title) +
+      `<p>${esc(b.notes)}</p><p>${esc(b.owner)} · ${link(b.sourceLink)}</p>` +
+      choices(lanes, b.bucket, (k) => move(b, k)) +
+      "<hr>" +
+      heading(
+        "Acceptance",
+        btn("+ Check", () =>
+          ask("New check", field("text", "Pass condition"), (d) =>
+            post("task-criterion", { taskId: b.id, ...d }),
+          ),
+        ),
+      ) +
+      (b.acceptanceCriteria || [])
+        .map(
+          (c) =>
+            `<p>${esc(c.text)}</p>` +
+            choices(
+              { pending: "Pending", passed: "Pass", failed: "Fail" },
+              c.status,
+              (status) =>
+                post("task-criterion", {
+                  taskId: b.id,
+                  criterionId: c.id,
+                  status,
+                }),
+            ) +
+            `<small>${esc(c.evidence)}</small><hr>`,
+        )
+        .join("") +
+      r.risks
+        .filter((x) => x.linkedTaskId === b.id)
+        .map((x) => pick(esc(x.title), "risks", "block warn"))
+        .join("")
+    );
+  }
+  const s = spec[kind];
+  if (!s) return "";
+  const audit = r.healthAudits.at(-1);
+  return (
+    heading(s.label) +
+    `<p>${esc(s.summary)}</p><small>${esc(s.model)} · ${esc(s.effort)}</small>` +
+    (kind === "auditor"
+      ? btn(
+          r.auditorRunning ? "Auditing…" : "Run audit now",
+          () => post("health-audit"),
+          "block",
+          r.auditorRunning ? "disabled" : "",
+        ) +
+        esc(r.auditorError) +
+        (audit
+          ? `<p>${esc(audit.headline)}</p><p>${esc(audit.recommendedAction)}</p>` +
+            link(audit.link)
+          : "")
+      : "") +
+    (kind === "thinking" ? btn("+ Explore an idea", think, "block") : "") +
+    steps[kind]
+      .flatMap((k) => r.nodes[k].threads)
+      .map((t) => link(t.link))
+      .join(" ") +
+    `<details><summary>Responsibilities and checks</summary>${["owns", "neverTouches", "criteria"].map((k) => `<h3>${{ owns: "Owns", neverTouches: "Out of scope", criteria: "Success checks" }[k]}</h3>` + (s[k] || []).map((x) => `<p>${esc(x.title ? x.title + " · " + x.detail : x)}</p>`).join("")).join("")}</details>` +
+    (kind === "harness"
+      ? details("Verification", r.nodes.det_gate.output)
+      : "") +
+    "<hr>" +
+    timeline([kind])
+  );
+}
+function field(name, label, optional = false) {
+  return `<label>${esc(label)}<input name="${name}" ${optional ? "" : "required"}></label>`;
+}
+function ask(title, html, fn) {
+  const d = $("dialog"),
+    form = $("form");
+  form.innerHTML =
+    heading(title) +
+    html +
+    '<div class="row"><button class="primary">Continue</button><button type="button" id="cancel">Cancel</button></div><p class="warn"></p>';
+  $("#cancel").onclick = () => d.close();
+  const target = r.id;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (target !== r.id) return d.close();
+    const ok = form.querySelector(".primary");
+    ok.disabled = true;
+    try {
+      await fn(Object.fromEntries(new FormData(form)));
+      d.close();
+    } catch (err) {
+      form.querySelector("p.warn").textContent = err.message;
+    } finally {
+      ok.disabled = false;
+    }
+  };
+  d.showModal();
+}
+function newRun() {
+  ask(
+    "New run",
+    `<label>Template<select name="templateId">${options(
+      Object.values(cfg.templates).map((t) => [t.id, t.name]),
+      cfg.defaultTemplate,
+    )}</select></label>
+ <label>Mode<select name="mode"><option value="demo">Interactive sample</option><option value="observer">Connected board · agent reports</option><option value="dry-run">Preview · simulated workflow</option><option value="live" ${cfg.orchestrator.available ? "" : "disabled"}>Live · requires T3 bridge</option></select></label>
+ <div id="custom" hidden>${field("title", "Name", true)}${field("goal", "Goal", true)}${field("question", "Design question (optional)", true)}<label>Profile<select name="profile">${options(
+   Object.entries(cfg.config.profiles).map(([v, p]) => [v, p.label]),
+   cfg.config.defaultProfile,
+ )}</select></label></div>`,
+    async (data) => {
+      if (data.mode !== "demo" && (!data.title.trim() || !data.goal.trim()))
+        throw Error("Enter a name and a goal.");
+      if (
+        data.mode === "live" &&
+        !confirm(
+          "Start live threads? This may spend tokens, run configured commands and change the configured repository.",
+        )
+      )
+        throw Error("Launch cancelled");
+      const result = await api(
+        data.mode === "demo"
+          ? "runs/demo"
+          : data.mode === "observer"
+            ? "runs/import-live"
+            : "runs",
+        {
+          ...data,
+          designQuestions: data.question ? [data.question] : [],
+        },
+      );
+      selection = "history";
+      await load(result.run.id);
+    },
+  );
+  $("[name=mode]").onchange = (e) =>
+    ($("#custom").hidden = e.target.value === "demo");
+}
+function task(bucket) {
+  ask(
+    "Add task",
+    field("title", "Task") +
+      field("owner", "Owner (defaults to Worker)", true) +
+      field("notes", "Notes", true) +
+      field("check", "Acceptance check", true),
+    (d) =>
+      post("backlog", {
+        ...d,
+        bucket,
+        owner: d.owner || "Worker",
+        acceptanceCriteria: d.check ? [d.check] : [],
+      }),
+  );
+}
+function risk() {
+  ask("New risk", field("title", "Risk") + field("detail", "Impact"), (d) =>
+    post("risks", d),
+  );
+}
+function criterion() {
+  ask(
+    "New criterion",
+    field("title", "Name") +
+      field("rule", "Rule") +
+      field("check", "Success check"),
+    (d) => post("link-thread", { ...d, status: "open" }),
+  );
+}
+function think() {
+  ask(
+    "Explore an idea",
+    field("topic", "Question") + field("contextNotes", "Context", true),
+    (d) => post("think", d),
+  );
+}
+async function mitigate(x) {
+  const id = crypto.randomUUID();
+  await post("backlog", { title: "Mitigate: " + x.title, id });
+  await post("risks", { ...x, linkedTaskId: id });
+}
+async function move(b, bucket) {
+  if (
+    bucket === "done" &&
+    b.acceptanceCriteria?.some((c) => c.status !== "passed") &&
+    !confirm("Some checks have not passed. Move to Done anyway?")
+  )
+    return;
+  await post("backlog", { ...b, bucket });
+}
+function search(query = "") {
+  const input = $("#q");
+  input.oninput = () => {
+    $("#results").innerHTML = [
+      ...Object.entries(spec).map(([k, s]) => [s.label, k]),
+      ...r.backlog.map((x) => [x.title, "task:" + x.id]),
+      ...r.traceability.map((x, i) => [x.title, "criterion:" + i]),
+      ["Risk register", "risks"],
+      ["Status history", "history"],
+      ["Stop conditions", "guard"],
+    ]
+      .filter(([l]) => l.toLowerCase().includes(input.value.toLowerCase()))
+      .map(([l, k]) => pick(esc(l), k, "block"))
+      .join("");
+  };
+  input.value = query;
+  input.oninput();
+  input.focus();
+}
+function report(err) {
+  notice(err.message);
+}
+document.onclick = (e) => {
+  const b = e.target.closest("[data-a]");
+  if (b) Promise.resolve().then(actions[b.dataset.a]).catch(report);
+};
+document.onkeydown = (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "k" && !$("dialog").open) {
+    e.preventDefault();
+    select("search");
+  }
+};
+document.ondragstart = (e) => {
+  const b = e.target.closest(".task");
+  if (b) e.dataTransfer.setData("text/plain", b.dataset.id);
+};
+document.ondragover = (e) => {
+  const lane = e.target.closest(".lane");
+  if (lane) {
+    e.preventDefault();
+    lane.classList.add("over");
+  }
+};
+document.ondragleave = (e) =>
+  e.target.closest(".lane")?.classList.remove("over");
+document.ondrop = (e) => {
+  const lane = e.target.closest(".lane");
+  if (lane) {
+    e.preventDefault();
+    lane.classList.remove("over");
+    const task = r.backlog.find(
+      (x) => x.id === e.dataTransfer.getData("text/plain"),
+    );
+    if (task) move(task, lane.dataset.lane).catch(report);
+  }
+};
+for (const split of document.querySelectorAll(".split")) {
+  const side = split.dataset.side;
+  const resize = (value) => {
+    document.documentElement.style.setProperty("--" + side, value);
+    localStorage.setItem("studio." + side, value);
+  };
+  resize(localStorage.getItem("studio." + side) || "");
+  split.ondblclick = () => resize("");
+  split.onpointerdown = (e) => {
+    split.setPointerCapture(e.pointerId);
+    split.onpointermove = (p) =>
+      resize(
+        Math.min(
+          innerWidth * 0.3,
+          Math.max(180, side === "left" ? p.clientX : innerWidth - p.clientX),
+        ) + "px",
+      );
+  };
+  split.onlostpointercapture = () => (split.onpointermove = null);
+}
+try {
+  cfg = await api("config");
+  await load(localStorage.getItem("studio.run"));
+  const events = new EventSource("/api/events");
+  let reload;
+  events.addEventListener("run:update", () => {
+    clearTimeout(reload);
+    reload = setTimeout(() => load().catch(report), 160);
+  });
+  events.onopen = () => load().catch(report);
+  events.onerror = () => notice("Reconnecting to Studio…");
+} catch (err) {
+  $("#stage").textContent = err.message;
+}

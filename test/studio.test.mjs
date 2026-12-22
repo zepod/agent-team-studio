@@ -1,0 +1,164 @@
+﻿import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StudioEngine } from "../src/engine.mjs";
+import { loadTemplates } from "../src/templates.mjs";
+import { createServer, loadWorkspaceConfig } from "../src/server.mjs";
+import { runDeterministicGate } from "../src/harness.mjs";
+
+function setup(t) {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-"));
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }));
+  const options = {
+    runsDir,
+    templates: loadTemplates("templates"),
+    config: loadWorkspaceConfig("config/workspace.json"),
+    env: { STUDIO_AUTO_SUMMARY: "0" },
+  };
+  return { engine: new StudioEngine(options), options };
+}
+
+for (const templateId of [
+  "game-dev",
+  "research-simulation",
+  "software-engineering",
+])
+  test(templateId + " demo and complete preview", async (t) => {
+    const { engine: e } = setup(t);
+    const demo = e.createDemoRun(templateId);
+    assert.equal(demo.templateId, templateId);
+    assert.equal(demo.backlog.length, 4);
+    const r = e.createRun({ templateId, options: { fastDryRun: true } });
+    await e.advance(r.id);
+    assert.equal(r.currentNode, "gate_design");
+    assert.ok(r.traceability.length);
+    await e.resolveHumanGate(r.id, { action: "approve" });
+    assert.equal(r.currentNode, "gate_review", r.nodes[r.currentNode]?.error);
+    assert.ok(r.backlog[0].acceptanceCriteria.length);
+    assert.equal(r.healthAudits.length, 0);
+    await e.resolveHumanGate(r.id, { action: "accept" });
+    assert.equal(r.status, "completed");
+  });
+
+test("team input contains only smaller statuses, updates are incremental and history survives reload", async (t) => {
+  const { engine: e, options } = setup(t),
+    r = e.createDemoRun();
+  const calls = [];
+  const infer = async (model, data, team) => {
+    assert.equal(model, "qwen2.5:1.5b");
+    calls.push(data);
+    if (team) {
+      assert.ok(data.every((x) => Object.keys(x).join() === "role,status"));
+      assert.ok(!JSON.stringify(data).includes("private"));
+      return "team " + calls.length;
+    }
+    return "short " + calls.length;
+  };
+  await e.refreshTeamSummary(r.id, { infer });
+  const n = calls.length;
+  assert.ok(n >= 3);
+  await e.refreshTeamSummary(r.id, { infer });
+  assert.equal(calls.length, n);
+  e.reportActivity(r.id, {
+    role: "worker",
+    model: "small",
+    state: "running",
+    id: "a",
+    work: "private task data",
+  });
+  await e.refreshTeamSummary(r.id, { infer });
+  assert.equal(calls.length, n + 2);
+  const saved = new StudioEngine(options).getRun(r.id);
+  assert.deepEqual(saved.statusHistory, r.statusHistory);
+  assert.equal(saved.statusHistory.filter((x) => x.role === "team").length, 2);
+  assert.equal(saved.statusHistory[0].text, saved.teamSummary.headline);
+});
+
+test("failed refresh preserves prior updates, rejects outdated output and unlocks retries", async (t) => {
+  const { engine: e } = setup(t),
+    r = e.createDemoRun();
+  await e.refreshTeamSummary(r.id, { infer: async () => "original" });
+  const result = await e.refreshTeamSummary(r.id, {
+    force: true,
+    infer: async () => {
+      e.updateBacklogItem(r.id, { title: "New", bucket: "active" });
+      return "old";
+    },
+  });
+  assert.ok(result.stale);
+  await e.refreshTeamSummary(r.id, {
+    infer: async () => {
+      throw Error("offline");
+    },
+  });
+  assert.match(r.summaryError, /offline/);
+  assert.equal(r.teamSummary.headline, "original");
+  assert.equal(r.summarizerRunning, false);
+  assert.ok(!r.statusHistory.some((x) => x.text === "old"));
+  await e.refreshTeamSummary(r.id, { infer: async () => "new" });
+  assert.equal(r.teamSummary.headline, "new");
+});
+
+test("pause retains checks, risk progress and checkpoint", async (t) => {
+  const { engine: e } = setup(t),
+    r = e.createDemoRun();
+  const b = r.backlog[0],
+    x = r.risks[0];
+  e.updateTaskCriterion(r.id, {
+    taskId: b.id,
+    criterionId: b.acceptanceCriteria[1].id,
+    status: "passed",
+  });
+  e.upsertRisk(r.id, { ...x, status: "resolved", resolutionNote: "Tested" });
+  await e.pauseTeam(r.id);
+  assert.ok(r.paused && r.history.length >= 2);
+  await e.resumeTeam(r.id);
+  assert.equal(b.acceptanceCriteria[1].status, "passed");
+  assert.equal(r.risks[0].history.at(-1).status, "resolved");
+});
+
+test("reject unsafe import names and unverified live candidates", async (t) => {
+  const { engine: e } = setup(t);
+  assert.throws(() => e.importLiveRun({ id: "../bad" }));
+  assert.throws(() => e.createRun({ mode: "live" }), /verifyCommand/);
+  await assert.rejects(
+    runDeterministicGate({
+      run: { id: "live", mode: "live" },
+      generatorResults: [{ output: {} }],
+      workspaceLock: e.workspaceLock,
+      config: {},
+    }),
+    /verifyCommand/,
+  );
+  assert.equal(e.workspaceLock.status().locked, false);
+});
+
+test("HTTP accepts local JSON and rejects cross-origin changes", async (t) => {
+  const { options } = setup(t);
+  const { server, engine } = createServer({
+    runsDir: options.runsDir,
+    configPath: "config/workspace.json",
+  });
+  engine.env = { STUDIO_AUTO_SUMMARY: "0" };
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  const url = "http://127.0.0.1:" + server.address().port + "/api/runs/demo";
+  const req = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  };
+  assert.equal(
+    (
+      await fetch(url, {
+        ...req,
+        headers: { ...req.headers, origin: "https://example.org" },
+      })
+    ).status,
+    403,
+  );
+  assert.equal((await fetch(url, req)).status, 201);
+  await new Promise((resolve) => server.close(resolve));
+});

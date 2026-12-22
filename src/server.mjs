@@ -1,0 +1,469 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StudioEngine } from "./engine.mjs";
+import { getOrchestratorStatus } from "./orchestrator-adapter.mjs";
+import {
+  loadTemplates,
+  resolveTemplate,
+  buildTeamSpecs,
+} from "./templates.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+const PUBLIC_DIR = path.join(ROOT, "public");
+const RUNS_DIR = path.join(ROOT, "runs");
+const TEMPLATES_DIR = path.join(ROOT, "templates");
+const DEFAULT_CONFIG_PATH = path.join(ROOT, "config", "workspace.json");
+const LOCAL_CONFIG_PATH = path.join(ROOT, "config", "workspace.local.json");
+const ENV_LOCAL_PATH = path.join(ROOT, ".env.local");
+
+function loadEnvLocal() {
+  if (!fs.existsSync(ENV_LOCAL_PATH)) return;
+  for (const line of fs.readFileSync(ENV_LOCAL_PATH, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (k && !process.env[k]) process.env[k] = v;
+  }
+}
+loadEnvLocal();
+
+export function loadWorkspaceConfig(configPath = null) {
+  const target =
+    configPath ||
+    process.env.STUDIO_CONFIG ||
+    (fs.existsSync(LOCAL_CONFIG_PATH)
+      ? LOCAL_CONFIG_PATH
+      : DEFAULT_CONFIG_PATH);
+  return JSON.parse(fs.readFileSync(target, "utf8"));
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    req.setEncoding("utf8");
+    let raw = "";
+    req.on("data", (chunk) => {
+      if (raw.length <= 2_000_000) raw += chunk;
+      if (raw.length > 2_000_000) reject(new Error("Request body too large"));
+    });
+    req.on("end", () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err.message}`));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+export function createServer({
+  port = Number(process.env.PORT || 4321),
+  host = "127.0.0.1",
+  runsDir = RUNS_DIR,
+  templatesDir = TEMPLATES_DIR,
+  configPath = null,
+} = {}) {
+  const config = loadWorkspaceConfig(configPath);
+  const templates = loadTemplates(templatesDir);
+  const engine = new StudioEngine({ config, templates, runsDir });
+  const sseClients = new Set();
+
+  function broadcast(eventName, payload) {
+    const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(chunk);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  engine.on("run:update", (summary) => broadcast("run:update", summary));
+  engine.on("event", (ev) => broadcast("event", ev));
+
+  let watchTimer = null;
+  const watcher = fs.watch(runsDir, (_ev, filename) => {
+    if (!filename || !filename.endsWith(".json") || filename.startsWith("."))
+      return;
+    clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => {
+      try {
+        const full = path.join(runsDir, filename);
+        if (!fs.existsSync(full)) return;
+        const diskRun = JSON.parse(fs.readFileSync(full, "utf8"));
+        if (!diskRun?.id) return;
+        const memRun = engine.getRun(diskRun.id);
+        if (
+          !memRun ||
+          (diskRun.updatedAt && diskRun.updatedAt > memRun.updatedAt)
+        ) {
+          engine.runs.set(diskRun.id, diskRun);
+          broadcast("run:update", engine.summarizeRun(diskRun));
+        }
+      } catch {
+        // ignore partial writes
+      }
+    }, 120);
+  });
+  watcher.unref?.();
+
+  const server = http.createServer(async (req, res) => {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+    );
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const authority = req.headers.host;
+    if (
+      ![
+        `localhost:${server.address().port}`,
+        `127.0.0.1:${server.address().port}`,
+      ].includes(authority) ||
+      (req.headers.origin && req.headers.origin !== `http://${authority}`) ||
+      (req.method === "POST" &&
+        !req.headers["content-type"]?.startsWith("application/json"))
+    ) {
+      return sendJson(res, 403, { error: "Local JSON requests only" });
+    }
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      return sendJson(res, 400, { error: "Invalid URL" });
+    }
+    const pathname = url.pathname;
+
+    try {
+      if (req.method === "GET" && pathname === "/api/events") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(`event: hello\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/config") {
+        const teamSpecsByTemplate = {};
+        for (const [tid, tpl] of Object.entries(templates)) {
+          teamSpecsByTemplate[tid] = {};
+          for (const pid of Object.keys(config.profiles || { lean: {} })) {
+            teamSpecsByTemplate[tid][pid] = buildTeamSpecs(config, tpl, pid);
+          }
+        }
+        const defTpl = resolveTemplate(
+          templates,
+          config.defaultTemplate,
+          "game-dev",
+        );
+        return sendJson(res, 200, {
+          config: {
+            profiles: config.profiles,
+            defaultProfile: config.defaultProfile,
+            summaryModel: config.orchestrator.models.summarizer.model,
+          },
+          templates,
+          defaultTemplate: defTpl.id,
+          teamSpecsByTemplate,
+          orchestrator: getOrchestratorStatus(),
+          workspaceLock: engine.workspaceLock.status(),
+        });
+      }
+
+      if (req.method === "GET" && pathname === "/api/runs") {
+        return sendJson(res, 200, { runs: engine.listRuns() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/webhook-queue/pop") {
+        return sendJson(res, 200, {
+          ok: true,
+          action: engine.popWebhookAction(),
+        });
+      }
+
+      if (req.method === "POST" && pathname === "/api/runs/demo") {
+        const body = await readBody(req);
+        const run = engine.createDemoRun(
+          body.templateId || config.defaultTemplate || "game-dev",
+        );
+        return sendJson(res, 201, { run });
+      }
+
+      if (req.method === "POST" && pathname === "/api/runs/import-live") {
+        const body = await readBody(req);
+        const run = engine.importLiveRun(body);
+        return sendJson(res, 201, { run });
+      }
+
+      if (req.method === "POST" && pathname === "/api/runs") {
+        const body = await readBody(req);
+        const mode = body.mode === "live" ? "live" : "dry-run";
+        if (mode === "live" && !getOrchestratorStatus().available) {
+          return sendJson(res, 400, {
+            error:
+              "Live mode requires an active orchestrator MCP bridge. Use Preview mode to run locally with zero API keys.",
+          });
+        }
+        const run = engine.createRun({
+          title: body.title,
+          goal: body.goal,
+          designQuestions: body.designQuestions,
+          templateId: body.templateId || config.defaultTemplate || "game-dev",
+          mode,
+          profile: body.profile || config.defaultProfile || "lean",
+          options: body.options || {},
+        });
+        if (body.autoStart !== false) {
+          engine.advance(run.id).catch(() => {});
+        }
+        return sendJson(res, 201, { run });
+      }
+
+      const runMatch = pathname.match(/^\/api\/runs\/([^/]+)(?:\/([^/]+))?$/);
+      if (runMatch) {
+        const runId = decodeURIComponent(runMatch[1]);
+        const sub = runMatch[2] || null;
+        const run = engine.getRun(runId);
+        if (!run)
+          return sendJson(res, 404, { error: `Run not found: ${runId}` });
+
+        if (req.method === "GET" && !sub) {
+          return sendJson(res, 200, {
+            run,
+            stopGuard: engine.getStopGuardMetrics(run),
+            workspaceLock: engine.workspaceLock.status(),
+          });
+        }
+
+        if (req.method === "POST" && sub === "start") {
+          if (run.paused) engine.resumeTeam(runId, {}).catch(() => {});
+          else engine.advance(runId).catch(() => {});
+          return sendJson(res, 202, { ok: true, run: engine.getRun(runId) });
+        }
+
+        if (req.method === "POST" && sub === "pause") {
+          const body = await readBody(req);
+          const out = await engine.pauseTeam(runId, {
+            reason: body.reason || "Paused from Studio UI",
+            interruptLive: body.interruptLive !== false,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            ...out,
+            stopGuard: engine.getStopGuardMetrics(out.run),
+          });
+        }
+
+        if (req.method === "POST" && sub === "resume") {
+          const body = await readBody(req);
+          const out = await engine.resumeTeam(runId, {
+            resumeNote: body.resumeNote || "",
+            resumeLive: body.resumeLive !== false,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            ...out,
+            stopGuard: engine.getStopGuardMetrics(out.run),
+          });
+        }
+
+        if (req.method === "POST" && sub === "extend-budget") {
+          const body = await readBody(req);
+          const out = await engine.extendStopBudget(runId, {
+            addInterventions: Number(body.addInterventions ?? 10),
+            addMinutes: Number(body.addMinutes ?? 60),
+            resumeNote: body.resumeNote || "",
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            ...out,
+            stopGuard: engine.getStopGuardMetrics(out.run),
+          });
+        }
+
+        if (req.method === "POST" && sub === "freeze-review") {
+          const body = await readBody(req);
+          const out = await engine.freezeForReview(runId, {
+            reason: body.reason || "Frozen for human review & alignment",
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            ...out,
+            stopGuard: engine.getStopGuardMetrics(out.run),
+          });
+        }
+
+        if (req.method === "POST" && sub === "gate") {
+          const body = await readBody(req);
+          if (run.paused || run.status !== "waiting_human")
+            return sendJson(res, 409, { error: "No active approval gate" });
+          engine
+            .resolveHumanGate(runId, {
+              action: body.action,
+              notes: body.notes || "",
+              editedContract: body.editedContract || null,
+            })
+            .catch(() => {});
+          return sendJson(res, 202, { ok: true, run: engine.getRun(runId) });
+        }
+
+        if (req.method === "POST" && sub === "rewind") {
+          const body = await readBody(req);
+          return sendJson(res, 200, {
+            ok: true,
+            run: engine.rewindRun(runId, Number(body.checkpointIndex)),
+          });
+        }
+
+        if (req.method === "POST" && sub === "link-thread") {
+          const body = await readBody(req);
+          return sendJson(res, 200, {
+            ok: true,
+            run: engine.linkDesignThread(runId, body),
+          });
+        }
+
+        if (req.method === "POST" && sub === "think") {
+          const body = await readBody(req);
+          const out = await engine.spawnThinking(runId, body);
+          return sendJson(res, 201, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "consolidate") {
+          const body = await readBody(req);
+          const out = await engine.handToConsolidator(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "backlog") {
+          const body = await readBody(req);
+          return sendJson(res, 200, {
+            ok: true,
+            run: engine.updateBacklogItem(runId, body),
+          });
+        }
+
+        if (req.method === "POST" && sub === "task-criterion") {
+          const body = await readBody(req);
+          return sendJson(res, 200, {
+            ok: true,
+            run: engine.updateTaskCriterion(runId, body),
+          });
+        }
+
+        if (req.method === "POST" && sub === "risks") {
+          const body = await readBody(req);
+          return sendJson(res, 200, {
+            ok: true,
+            run: engine.upsertRisk(runId, body),
+          });
+        }
+
+        if (req.method === "POST" && sub === "health-audit") {
+          const body = await readBody(req);
+          engine
+            .runHealthAudit(runId, {
+              reason: body.reason || "Manual audit triggered from Studio UI",
+              forceNotify: Boolean(body.forceNotify),
+            })
+            .catch(() => {});
+          return sendJson(res, 202, { ok: true, run: engine.getRun(runId) });
+        }
+
+        if (req.method === "POST" && sub === "health-audit-result") {
+          const body = await readBody(req);
+          const out = await engine.recordHealthAuditResult(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "activity") {
+          return sendJson(
+            res,
+            200,
+            engine.reportActivity(runId, await readBody(req)),
+          );
+        }
+        if (req.method === "POST" && sub === "summarize") {
+          const body = await readBody(req);
+          const out = await engine.refreshTeamSummary(runId, {
+            force: Boolean(body.force),
+          });
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+      }
+
+      if (req.method === "GET") {
+        const rel =
+          pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        const filePath = path.resolve(PUBLIC_DIR, rel);
+        if (
+          !filePath.startsWith(PUBLIC_DIR + path.sep) ||
+          !fs.existsSync(filePath) ||
+          fs.statSync(filePath).isDirectory()
+        ) {
+          return sendJson(res, 404, { error: "Not found" });
+        }
+        const ext = path.extname(filePath);
+        res.writeHead(200, {
+          "Content-Type": MIME[ext] || "application/octet-stream",
+          "Cache-Control": "no-store",
+        });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+
+      sendJson(res, 405, { error: "Method not allowed" });
+    } catch (err) {
+      sendJson(res, 500, { error: err.message });
+    }
+  });
+
+  server.on("close", () => {
+    watcher.close();
+    clearTimeout(watchTimer);
+  });
+  return { server, engine, port, host };
+}
+
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const { server, port, host } = createServer();
+  server.listen(port, host, () => {
+    console.log(`Agent Team Studio listening at http://${host}:${port}`);
+    const orch = getOrchestratorStatus();
+    console.log(
+      orch.available
+        ? `Live Orchestrator Bridge: CONNECTED`
+        : `Live Orchestrator Bridge: Preview mode ready (no API keys needed; launch from a T3 Code terminal for live mode)`,
+    );
+  });
+}

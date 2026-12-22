@@ -1,0 +1,25 @@
+{
+  "name": "agent-team-studio",
+  "version": "1.0.0",
+  "description": "Visual Graph-and-Team Workbench for orchestrating multi-agent AI engineering & game-dev teams with Kanban acceptance checks, risk resolution tracking, checkpoint controls, and deliberate stop guards.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "mcp": "node src/mcp-server.mjs",
+    "test": "node --test"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "orchestration",
+    "mcp",
+    "game-dev",
+    "kanban",
+    "workbench",
+    "workflow"
+  ]
+}

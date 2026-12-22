@@ -1,0 +1,336 @@
+{
+  "id": "game-dev",
+  "name": "Game Development Studio",
+  "badge": "Default",
+  "tagline": "Creative Director, Thinking Partners, Consolidator & Reviewer, Implementation Worker, Automated Harness, and on-request Team Health Auditor.",
+  "humanReviewLabel": "Playtest",
+  "humanReviewAction": "Freeze for Playtest",
+  "lockLabel": "Engine / Build Lock",
+  "harnessSummary": "Headless Simulation · Captures",
+  "invariants": [
+    "Every mechanic must produce player-observable cause and effect rather than hidden constants.",
+    "Evaluate changes with matched controls on identical starting states before tuning parameters.",
+    "Never self-certify visual or gameplay feel — pause at the Playtest Gate for human sign-off.",
+    "Run automated builds and visual captures in the background without stealing desktop focus."
+  ],
+  "rubric": [
+    {
+      "key": "playerReadability",
+      "label": "Player Readability",
+      "detail": "Systems communicate state and cause-and-effect clearly during play."
+    },
+    {
+      "key": "gameplayFeel",
+      "label": "Gameplay & Pacing",
+      "detail": "Decisions produce legible consequences and meaningful follow-up choices."
+    },
+    {
+      "key": "stability",
+      "label": "Stability & Parity",
+      "detail": "Headless simulation benchmarks match packaged player behavior with zero regressions."
+    },
+    {
+      "key": "simplicity",
+      "label": "Simplicity",
+      "detail": "Few shared, observable mechanisms without overlapping coefficient hacks."
+    }
+  ],
+  "roles": {
+    "director": {
+      "label": "You · Creative Director",
+      "shortLabel": "You",
+      "tier": "Direction",
+      "summary": "Sets creative vision, spots gaps, spawns Thinking Partners, and gives final visual & feel playtest sign-off.",
+      "model": "Human Lead",
+      "isolation": "Works natively in chat threads + playable builds",
+      "contextMode": "Directs team via threads & gates",
+      "owns": [
+        "Creative vision & feel",
+        "Spawning side Thinking threads",
+        "Final playtest acceptance"
+      ],
+      "neverTouches": [
+        "Routine polling",
+        "Manual JSON plumbing"
+      ],
+      "criteria": [
+        {
+          "title": "Player agency & feel",
+          "detail": "Players can read the world, predict actions, observe consequences, and adapt.",
+          "tag": "North Star"
+        },
+        {
+          "title": "Visual & playtest authority",
+          "detail": "Only the Creative Director signs off on final feel, pacing, and presentation.",
+          "tag": "Authority"
+        }
+      ]
+    },
+    "auditor": {
+      "label": "Team Health Auditor",
+      "shortLabel": "Health Auditor",
+      "tier": "Meta-Audit · On Request",
+      "summary": "Independent third-party model that opens a fresh thread on request to judge whether the whole team is converging effectively toward the goal.",
+      "isolation": "Fresh read-only thread per audit",
+      "contextMode": "On request only (0 idle tokens)",
+      "owns": [
+        "Team health signal (Green / Amber / Red)",
+        "Detecting oscillation, scope drift & benchmark overfitting",
+        "Escalating strategic risks to Creative Director"
+      ],
+      "neverTouches": [
+        "Runtime game code",
+        "Micro-steering the Worker",
+        "Editing design ledger"
+      ],
+      "criteria": [
+        {
+          "title": "Goal convergence",
+          "detail": "Verifies effort moves toward playable feel rather than polishing isolated bench metrics.",
+          "tag": "Trajectory"
+        },
+        {
+          "title": "Anti-oscillation",
+          "detail": "Flags repeated steer churn or unresolved parity confounds early.",
+          "tag": "Efficiency"
+        },
+        {
+          "title": "Risk escalation",
+          "detail": "Surfaces Amber/Red risks with one decisive next action.",
+          "tag": "Escalation"
+        }
+      ]
+    },
+    "thinking": {
+      "label": "Thinking Partners",
+      "shortLabel": "Thinking",
+      "tier": "Exploration",
+      "summary": "Ad-hoc read-only side threads you spin up to think through a design idea or limitation and crystallize concrete rules & checks.",
+      "isolation": "Read-only parallel exploration threads",
+      "contextMode": "Fresh context per question (0 cost when idle)",
+      "owns": [
+        "Exploring ideas & edge cases with you",
+        "Drafting crisp design rules & checks",
+        "Handing settled decisions to Consolidator"
+      ],
+      "neverTouches": [
+        "Runtime source files",
+        "Main git checkout",
+        "Game engine builds"
+      ],
+      "criteria": [
+        {
+          "title": "Read-only discipline",
+          "detail": "Never modifies gameplay code while exploring ideas.",
+          "tag": "Boundary"
+        },
+        {
+          "title": "Few shared causes",
+          "detail": "Prefers composable, observable mechanisms over one-off special cases.",
+          "tag": "Design"
+        },
+        {
+          "title": "Testable criteria",
+          "detail": "Every settled idea yields a concrete acceptance check or matched control.",
+          "tag": "Rigor"
+        }
+      ]
+    },
+    "consolidator": {
+      "label": "Consolidator & Reviewer",
+      "shortLabel": "Consolidator",
+      "tier": "Coherence & Convergence",
+      "summary": "Keeper of coherence: reconciles settled Thinking threads into living Criteria & Kanban Roadmap, audits evidence, and steers the Worker.",
+      "isolation": "Read-only + owns shared design notes",
+      "contextMode": "Event-driven on settlements & checkpoints",
+      "owns": [
+        "Design ledger & notes",
+        "Living Criteria Matrix",
+        "Kanban Roadmap & task checks",
+        "Evidence-based Worker steers"
+      ],
+      "neverTouches": [
+        "Runtime game code",
+        "Launching foreground builds",
+        "Silently skipping failed checks"
+      ],
+      "criteria": [
+        {
+          "title": "System coherence",
+          "detail": "Keeps new mechanics aligned with existing invariants and world feel.",
+          "tag": "Rubric 1–5"
+        },
+        {
+          "title": "Matched-control rigor",
+          "detail": "Demands identical baselines and flags bench-vs-player divergence.",
+          "tag": "Audit"
+        },
+        {
+          "title": "Risk progression",
+          "detail": "Tracks raised risks through Investigating → Mitigating → Resolved.",
+          "tag": "Governance"
+        }
+      ]
+    },
+    "worker": {
+      "label": "Implementation Worker",
+      "shortLabel": "Worker",
+      "tier": "Execution",
+      "summary": "Sole owner of gameplay runtime & playable builds. Executes the active roadmap slice and resolves Reviewer steers.",
+      "isolation": "Single runtime owner · isolated worktree branches",
+      "contextMode": "Focused slice (clean reset per milestone)",
+      "owns": [
+        "Gameplay & simulation runtime",
+        "Headless test benches",
+        "Playable builds & progress notes"
+      ],
+      "neverTouches": [
+        "Design ledger owned by Consolidator",
+        "Self-certifying playtest sign-off",
+        "Stealing foreground focus"
+      ],
+      "criteria": [
+        {
+          "title": "Matched controls",
+          "detail": "Compares before/after on identical starting states and seeds.",
+          "tag": "Rigor"
+        },
+        {
+          "title": "Reversible slices",
+          "detail": "Simplifies redundant rules instead of stacking fragile constants.",
+          "tag": "Architecture"
+        },
+        {
+          "title": "Resolve Reviewer steers",
+          "detail": "Verifies and closes every challenge raised by Consolidator.",
+          "tag": "Convergence"
+        }
+      ]
+    },
+    "harness": {
+      "label": "Automated Harness",
+      "shortLabel": "Harness",
+      "tier": "Ground Truth",
+      "summary": "Zero-token deterministic verification: headless simulations, regression checks, automated visual captures, and exclusive build lock.",
+      "isolation": "Exclusive Engine / Build Lock",
+      "contextMode": "Deterministic scripts (0 LLM tokens)",
+      "owns": [
+        "Headless simulation & unit tests",
+        "Archived regression suites",
+        "Background build & screenshot captures"
+      ],
+      "neverTouches": [
+        "LLM tokens",
+        "Foreground window focus"
+      ],
+      "criteria": [
+        {
+          "title": "Deterministic assertions",
+          "detail": "Core simulation and invariant suites exit 0.",
+          "tag": "Bench"
+        },
+        {
+          "title": "Regression protection",
+          "detail": "Verified baselines do not silently degrade.",
+          "tag": "Regression"
+        },
+        {
+          "title": "Bench = Player parity",
+          "detail": "Catches divergence between headless runner and packaged build.",
+          "tag": "Parity"
+        }
+      ]
+    }
+  },
+  "channels": {
+    "auditor->director": "Health Auditor → You",
+    "consolidator<->worker": "Consolidator ↔ Worker",
+    "thinking->consolidator": "Thinking → Consolidator",
+    "director<->thinking": "You ↔ Thinking",
+    "worker<->harness": "Worker ↔ Harness",
+    "worker->director": "Worker → You"
+  },
+  "presets": [
+    {
+      "id": "launch",
+      "title": "Orbit Courier",
+      "goal": "Make the first lunar landing readable with sound off.",
+      "designQuestions": [
+        "When should the landing lights change color?"
+      ]
+    }
+  ],
+  "demoSeed": {
+    "title": "Orbit Courier",
+    "goal": "Make the first lunar landing readable with sound off.",
+    "backlog": [
+      {
+        "id": "task0",
+        "title": "Tune landing lights",
+        "bucket": "active",
+        "owner": "Worker",
+        "notes": "Make the first lunar landing readable with sound off.",
+        "acceptanceCriteria": [
+          {
+            "text": "Compare with the baseline",
+            "status": "passed"
+          },
+          {
+            "text": "Check the edge case",
+            "status": "pending"
+          }
+        ]
+      },
+      {
+        "id": "task1",
+        "title": "Test controller rumble",
+        "bucket": "next",
+        "owner": "Worker",
+        "notes": "",
+        "acceptanceCriteria": []
+      },
+      {
+        "id": "task2",
+        "title": "Add a night route",
+        "bucket": "deferred",
+        "owner": "Worker",
+        "notes": "",
+        "acceptanceCriteria": []
+      },
+      {
+        "id": "task3",
+        "title": "Map the approach",
+        "bucket": "done",
+        "owner": "Worker",
+        "notes": "",
+        "acceptanceCriteria": []
+      }
+    ],
+    "traceability": [
+      {
+        "id": "c0",
+        "title": "Landing cues",
+        "rule": "Make the first lunar landing readable with sound off.",
+        "check": "Compare with the original under identical conditions.",
+        "status": "testing"
+      },
+      {
+        "id": "c1",
+        "title": "Silent approach",
+        "rule": "Make the first lunar landing readable with sound off.",
+        "check": "Compare with the original under identical conditions.",
+        "status": "open"
+      }
+    ],
+    "risks": [
+      {
+        "id": "risk1",
+        "title": "Bright backgrounds may hide the signal",
+        "status": "investigating",
+        "severity": "medium",
+        "owner": "Reviewer",
+        "linkedTaskId": "task0"
+      }
+    ]
+  }
+}

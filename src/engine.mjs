@@ -1,0 +1,2639 @@
+import { refresh, schedule, observe } from "./status.mjs";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import {
+  DESIGN_MEMO_SCHEMA,
+  MILESTONE_CONTRACT_SCHEMA,
+  ARCHITECT_PLAN_SCHEMA,
+  GENERATOR_SLICE_SCHEMA,
+  EVALUATOR_VERDICT_SCHEMA,
+  DELIVERY_RESULT_SCHEMA,
+  TEAM_HEALTH_SCHEMA,
+} from "./schemas.mjs";
+import {
+  buildDesignMemoPrompt,
+  buildContractPrompt,
+  buildArchitectPrompt,
+  buildGeneratorPrompt,
+  buildEvaluatorPrompt,
+  buildDeliveryPrompt,
+  buildHealthAuditorPrompt,
+} from "./prompts.mjs";
+import {
+  runLiveNode,
+  runDryNode,
+  openHumanGateThread,
+  fetchThreadInterventions,
+  launchThinkingThread,
+  notifyConsolidatorThread,
+} from "./orchestrator-adapter.mjs";
+import {
+  WorkspaceLock,
+  runDeterministicGate,
+  recordBranchRevert,
+} from "./harness.mjs";
+import { resolveTemplate } from "./templates.mjs";
+
+export function resolveStopConditions(config, profileId) {
+  const id =
+    profileId && config.stopConditions?.[profileId]
+      ? profileId
+      : config.defaultProfile || "lean";
+  const sc = config.stopConditions?.[id] || {};
+  return {
+    maxInterventions: Number(sc.maxInterventions || 25),
+    maxRunMinutes: Number(sc.maxRunMinutes || 120),
+    stopOnRedHealth: sc.stopOnRedHealth !== false,
+    requireReviewBeforeNextCycle: sc.requireReviewBeforeNextCycle !== false,
+  };
+}
+
+export function resolveProfile(config, profileId) {
+  const id =
+    profileId && config.profiles?.[profileId]
+      ? profileId
+      : config.defaultProfile || "lean";
+  const prof = config.profiles?.[id] || {
+    label: "Lean",
+    maxSlices: 1,
+    budgets: config.budgets,
+    modelOverrides: {},
+  };
+  const models = {
+    ...(config.orchestrator?.models || {}),
+    ...(prof.modelOverrides || {}),
+  };
+  return {
+    id,
+    label: prof.label,
+    description: prof.description || "",
+    maxSlices: prof.maxSlices || 1,
+    budgets: { ...(config.budgets || {}), ...(prof.budgets || {}) },
+    stopConditions: resolveStopConditions(config, id),
+    models,
+  };
+}
+
+export const NODE_IDS = [
+  "design",
+  "contract",
+  "gate_design",
+  "architect",
+  "loops",
+  "det_gate",
+  "evaluator",
+  "delivery",
+  "gate_review",
+];
+
+function clone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function defaultNodeState() {
+  return {
+    status: "pending", // pending | running | waiting_human | passed | failed | revising | reverted
+    startedAt: null,
+    finishedAt: null,
+    threads: [],
+    output: null,
+    error: null,
+    attempts: 0,
+  };
+}
+
+export class StudioEngine extends EventEmitter {
+  constructor({ config, templates, runsDir, env = process.env }) {
+    super();
+    this.config = config;
+    this.templates = templates || {};
+    this.runsDir = runsDir;
+    this.env = env;
+    this.workspaceLock = new WorkspaceLock(runsDir);
+    this.runs = new Map();
+    this.activeExecutions = new Set();
+    this.attachedMonitors = new Map();
+    this.webhookQueuePath = path.join(runsDir, ".webhook-queue.json");
+    fs.mkdirSync(runsDir, { recursive: true });
+    this.loadExistingRuns();
+  }
+
+  getTemplateForRun(run) {
+    return resolveTemplate(
+      this.templates,
+      run?.templateId,
+      this.config.defaultTemplate || "game-dev",
+    );
+  }
+
+  // ================= WEBHOOK FIFO DISPATCH QUEUE =================
+  enqueueWebhookAction(payload) {
+    let queue = [];
+    try {
+      if (fs.existsSync(this.webhookQueuePath)) {
+        queue = JSON.parse(fs.readFileSync(this.webhookQueuePath, "utf8"));
+        if (!Array.isArray(queue)) queue = [];
+      }
+    } catch {
+      queue = [];
+    }
+    const item = {
+      id: `wh-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 5)}`,
+      at: new Date().toISOString(),
+      ...payload,
+    };
+    queue.push(item);
+    if (queue.length > 20) queue = queue.slice(-20);
+    fs.writeFileSync(
+      this.webhookQueuePath,
+      JSON.stringify(queue, null, 2),
+      "utf8",
+    );
+    return item;
+  }
+
+  popWebhookAction() {
+    let queue = [];
+    try {
+      if (fs.existsSync(this.webhookQueuePath)) {
+        queue = JSON.parse(fs.readFileSync(this.webhookQueuePath, "utf8"));
+        if (!Array.isArray(queue)) queue = [];
+      }
+    } catch {
+      queue = [];
+    }
+    if (!queue.length) return null;
+    const item = queue.shift();
+    fs.writeFileSync(
+      this.webhookQueuePath,
+      JSON.stringify(queue, null, 2),
+      "utf8",
+    );
+    return item;
+  }
+
+  async postToStudioWebhook(payload) {
+    const webhookUrl =
+      this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
+    if (!webhookUrl) return false;
+    const queued = this.enqueueWebhookAction(payload);
+    const resp = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(queued),
+    });
+    if (!resp.ok)
+      throw new Error(
+        `Studio webhook HTTP ${resp.status}: ${await resp.text()}`,
+      );
+    return true;
+  }
+
+  // ================= DEMO & LIVE IMPORT =================
+  createDemoRun(templateId = null) {
+    const tpl = resolveTemplate(
+      this.templates,
+      templateId,
+      this.config.defaultTemplate || "game-dev",
+    );
+    const seed = tpl.demoSeed || {};
+    const now = new Date().toISOString();
+    const id = `demo-${tpl.id}-${crypto.randomUUID().slice(0, 5)}`;
+    const nodes = {};
+    for (const nid of NODE_IDS) nodes[nid] = defaultNodeState();
+    nodes.design.status = "passed";
+    nodes.contract.status = "passed";
+    nodes.gate_design.status = "passed";
+    nodes.architect.status = "passed";
+    nodes.loops.status = "running";
+    nodes.loops.startedAt = new Date(Date.now() - 18 * 60_000).toISOString();
+    nodes.loops.output = [
+      {
+        sliceId: "slice-a",
+        status: "running",
+        commitSha: "HEAD",
+        branch: "feature/demo",
+        summary:
+          seed.backlog?.[0]?.notes ||
+          "Working on active roadmap slice in isolated worktree.",
+        metrics: {},
+        caveats: [],
+      },
+    ];
+
+    const run = {
+      id,
+      templateId: tpl.id,
+      title: seed.title || `${tpl.name} · Interactive Demo`,
+      goal:
+        seed.goal ||
+        tpl.presets?.[0]?.goal ||
+        "Explore Agent Team Studio interactively.",
+      designQuestions: tpl.presets?.[0]?.designQuestions || [],
+      mode: "dry-run",
+      profile: this.config.defaultProfile || "lean",
+      options: { dryScenario: "revise-then-pass", isDemo: true },
+      status: "running",
+      paused: false,
+      pausedAt: null,
+      pausedFromStatus: null,
+      pausedReason: null,
+      pausedAccumulatedMs: 0,
+      stopReason: null,
+      stopBudget: {
+        ...resolveStopConditions(
+          this.config,
+          this.config.defaultProfile || "lean",
+        ),
+        baselineInterventions: 0,
+        baselineStartedAt: new Date(Date.now() - 18 * 60_000).toISOString(),
+        extendedCount: 0,
+      },
+      currentNode: "loops",
+      activeEdge: "consolidator<->worker",
+      lastTransition:
+        "Interactive demo loaded — try dragging tasks, toggling checks, advancing risks, or pausing the team",
+      createdAt: now,
+      updatedAt: now,
+      counters: {
+        loopRetries: 0,
+        evaluatorRuns: 0,
+        evaluatorRevisions: 0,
+        architectReplans: 0,
+        detGateRuns: 0,
+      },
+      context: {
+        designMemos: null,
+        contract: {
+          milestoneTitle: seed.title || tpl.name,
+          goal: seed.goal || "",
+          invariants: tpl.invariants || [],
+          outOfScope: [],
+          preRegisteredChecks: [],
+          undecidedDesignQuestions: [],
+        },
+        humanDesignFeedback: null,
+        architectPlan: null,
+        generatorResults: null,
+        hardFail: null,
+        evaluatorCritique: null,
+        previousRejection: null,
+        gateManifest: null,
+        evaluatorVerdict: null,
+        deliveryResult: null,
+        reviewFeedback: null,
+        revertedBranches: [],
+        controlThreadId: null,
+        controlThreadLink: null,
+      },
+      nodes,
+      interventions: (seed.interventions || []).map((iv, idx) => ({
+        ...iv,
+        at: new Date(Date.now() - (20 - idx * 7) * 60_000).toISOString(),
+        response: iv.response
+          ? {
+              ...iv.response,
+              at: new Date(Date.now() - (19 - idx * 7) * 60_000).toISOString(),
+            }
+          : null,
+      })),
+      traceability: (seed.traceability || []).map((t) => ({
+        ...t,
+        updatedAt: now,
+      })),
+      backlog: (seed.backlog || []).map((b) => ({
+        ...b,
+        acceptanceCriteria: this.normalizeAcceptanceCriteria(
+          b.acceptanceCriteria || [],
+        ),
+        updatedAt: now,
+      })),
+      risks: (seed.risks || []).map((r) => ({
+        ...r,
+        history: [
+          {
+            at: now,
+            status: r.status || "open",
+            note: r.resolutionNote || `Raised (${r.source || "Demo"})`,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      })),
+      thinkingThreads: [],
+      healthStatus: seed.healthStatus || "unknown",
+      healthAudits: (seed.healthAudits || []).map((a) => ({
+        ...a,
+        at: now,
+        model: "Team Health Auditor",
+      })),
+      auditorRunning: false,
+      auditorError: null,
+      teamSummary: null,
+      summarizerRunning: false,
+      events: [],
+      history: [],
+    };
+
+    this.recordEvent(
+      run,
+      "demo_created",
+      `Loaded interactive ${tpl.name} demo`,
+    );
+    this.recordCheckpoint(run, "Initial Demo State");
+    this.runs.set(id, run);
+    this.saveRun(run);
+    return run;
+  }
+
+  importLiveRun(spec) {
+    const id =
+      spec.id ||
+      `live-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 6)}`;
+    if (
+      typeof id !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(id) ||
+      this.runs.has(id)
+    )
+      throw Error("Invalid or duplicate run ID");
+    const templateId =
+      spec.templateId || this.config.defaultTemplate || "game-dev";
+    const nodes = {};
+    for (const nid of NODE_IDS) {
+      nodes[nid] = { ...defaultNodeState(), ...(spec.nodes?.[nid] || {}) };
+    }
+    const run = {
+      id,
+      templateId,
+      title: spec.title,
+      goal: spec.goal,
+      designQuestions: spec.designQuestions || [],
+      mode: "live",
+      profile: spec.profile || this.config.defaultProfile || "lean",
+      options: {
+        attachedThreadId: spec.attachedThreadId || null,
+        attachedNodeId: spec.attachedNodeId || null,
+        boundScheduleIds: Array.isArray(spec.boundScheduleIds)
+          ? spec.boundScheduleIds
+          : [],
+        observer: true,
+        autoAdvanceOnComplete: false,
+      },
+      status: spec.status || "running",
+      paused: Boolean(spec.paused),
+      pausedAt: spec.pausedAt || null,
+      pausedFromStatus: spec.pausedFromStatus || null,
+      pausedReason: spec.pausedReason || null,
+      pausedAccumulatedMs: Number(spec.pausedAccumulatedMs || 0),
+      stopReason: spec.stopReason || null,
+      stopBudget: {
+        ...resolveStopConditions(
+          this.config,
+          spec.profile || this.config.defaultProfile || "lean",
+        ),
+        baselineInterventions: (spec.interventions || []).length,
+        baselineStartedAt: new Date().toISOString(),
+        extendedCount: 0,
+        ...(spec.stopBudget || {}),
+      },
+      currentNode: spec.currentNode || "loops",
+      activeEdge: spec.activeEdge || null,
+      lastTransition:
+        spec.lastTransition || "Attached to live orchestrator thread",
+      createdAt: spec.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      counters: {
+        loopRetries: 0,
+        evaluatorRuns: 0,
+        evaluatorRevisions: 0,
+        architectReplans: 0,
+        detGateRuns: 0,
+        ...(spec.counters || {}),
+      },
+      context: {
+        designMemos: null,
+        contract: null,
+        humanDesignFeedback: null,
+        architectPlan: null,
+        generatorResults: null,
+        hardFail: null,
+        evaluatorCritique: null,
+        previousRejection: null,
+        gateManifest: null,
+        evaluatorVerdict: null,
+        deliveryResult: null,
+        reviewFeedback: null,
+        revertedBranches: [],
+        controlThreadId: null,
+        controlThreadLink: null,
+        ...(spec.context || {}),
+      },
+      nodes,
+      interventions: (spec.interventions || []).map(
+        ({ position, actor, state }) => ({ position, actor, state }),
+      ),
+      traceability: spec.traceability || [],
+      backlog: spec.backlog || [],
+      risks: spec.risks || [],
+      thinkingThreads: spec.thinkingThreads || [],
+      healthStatus: spec.healthStatus || "unknown",
+      healthAudits: spec.healthAudits || [],
+      auditorRunning: false,
+      auditorError: null,
+      events: spec.events || [],
+      history: spec.history || [],
+    };
+
+    this.recordEvent(run, "live_attached", `Attached live run "${run.title}"`);
+    this.recordCheckpoint(run, "Attached Live State");
+    this.runs.set(id, run);
+    this.saveRun(run);
+
+    if (
+      run.options.attachedThreadId &&
+      run.options.attachedNodeId &&
+      !run.paused
+    ) {
+      this.startAttachedMonitor(
+        id,
+        run.options.attachedNodeId,
+        run.options.attachedThreadId,
+      );
+    }
+    return run;
+  }
+
+  reportActivity(runId, { id, role, model, state, work }) {
+    const run = this.getRun(runId);
+    if (
+      !run ||
+      typeof id !== "string" ||
+      !/^[a-z0-9_-]{1,60}$/i.test(id || "") ||
+      !["worker", "thinking", "consolidator", "auditor"].includes(role) ||
+      !["running", "blocked", "waiting", "finished"].includes(state) ||
+      typeof model !== "string" ||
+      !model ||
+      typeof work !== "string" ||
+      !work.trim()
+    )
+      throw Error("Invalid activity");
+    run.activity ||= {};
+    run.activity["agent-" + id] = {
+      id,
+      role,
+      model: model.slice(0, 80),
+      state,
+      work: work.slice(0, 600),
+    };
+    this.saveRun(run);
+    return { ok: true };
+  }
+
+  // ================= CRITERIA, THINKING, BACKLOG & RISKS =================
+  linkDesignThread(
+    runId,
+    { threadId, link, title, rule, check, status = "testing" },
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.traceability = run.traceability || [];
+    const entry = {
+      id: `tr-${Date.now().toString(36)}`,
+      threadId: threadId || null,
+      link: link || null,
+      title: title || "Design thread",
+      rule: rule || "",
+      check: check || "",
+      status: ["proven", "testing", "open", "risk"].includes(status)
+        ? status
+        : "testing",
+      updatedAt: new Date().toISOString(),
+    };
+    const existingIdx = threadId
+      ? run.traceability.findIndex((t) => t.threadId === threadId)
+      : run.traceability.findIndex(
+          (t) => t.title.toLowerCase() === entry.title.toLowerCase(),
+        );
+    if (existingIdx >= 0)
+      run.traceability[existingIdx] = {
+        ...run.traceability[existingIdx],
+        ...entry,
+        id: run.traceability[existingIdx].id,
+      };
+    else run.traceability.push(entry);
+
+    if (
+      threadId &&
+      !run.nodes.design.threads.some((t) => t.threadId === threadId)
+    ) {
+      run.nodes.design.threads.push({
+        threadId,
+        link,
+        model: "Design Partner",
+        sliceId: title?.slice(0, 18),
+      });
+    }
+    this.recordEvent(
+      run,
+      "design_linked",
+      `Updated Criteria Matrix: ${entry.title} (${entry.status})`,
+    );
+    this.saveRun(run);
+    return run;
+  }
+
+  async spawnThinking(runId, { topic, contextNotes = "" }) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (!topic?.trim())
+      throw new Error("Topic is required to start a Thinking Partner thread.");
+
+    run.thinkingThreads = run.thinkingThreads || [];
+    const template = this.getTemplateForRun(run);
+    let launched;
+    const webhookUrl =
+      this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
+
+    if (run.mode === "live" && webhookUrl) {
+      await this.postToStudioWebhook({
+        action: "spawn_thinking",
+        runId: run.id,
+        templateId: template.id,
+        topic: topic.trim(),
+        contextNotes: contextNotes.trim(),
+      });
+      launched = {
+        threadId: `pending-think-${crypto.randomUUID().slice(0, 6)}`,
+        link: null,
+        title: `Think · ${topic.trim()}`,
+        topic: topic.trim(),
+        model: "Webhook (launching…)",
+      };
+    } else if (run.mode === "live") {
+      launched = await launchThinkingThread({
+        config: this.config,
+        template,
+        run,
+        topic: topic.trim(),
+        contextNotes: contextNotes.trim(),
+        env: this.env,
+      });
+    } else {
+      const fakeId = `preview-think-${crypto.randomUUID().slice(0, 6)}`;
+      launched = {
+        threadId: fakeId,
+        link: null,
+        title: `Think · ${topic.trim()}`,
+        topic: topic.trim(),
+        model: "Preview Thinking Partner",
+      };
+    }
+
+    const entry = {
+      threadId: launched.threadId,
+      link: launched.link,
+      title: launched.title,
+      topic: launched.topic,
+      model: launched.model,
+      status: "running",
+      createdAt: new Date().toISOString(),
+    };
+    run.thinkingThreads.unshift(entry);
+    run.nodes.design.threads.unshift({
+      threadId: entry.threadId,
+      link: entry.link,
+      model: entry.model,
+      sliceId: topic.trim().slice(0, 22),
+    });
+    run.activeEdge = "director->thinking";
+    this.recordEvent(
+      run,
+      "thinking_spawned",
+      `Spawned Thinking Partner: "${topic.trim()}"`,
+    );
+    this.saveRun(run);
+    return { run, thread: entry };
+  }
+
+  async handToConsolidator(
+    runId,
+    {
+      title,
+      rule,
+      check,
+      status = "testing",
+      threadId = null,
+      link = null,
+      backlogTitle = "",
+      backlogBucket = "next",
+      backlogNotes = "",
+      notifyConsolidator = false,
+    },
+  ) {
+    const run = this.linkDesignThread(runId, {
+      threadId,
+      link,
+      title,
+      rule,
+      check,
+      status,
+    });
+    run.thinkingThreads = run.thinkingThreads || [];
+    if (threadId) {
+      const th = run.thinkingThreads.find((t) => t.threadId === threadId);
+      if (th) th.status = "settled";
+    }
+
+    let backlogNote = "";
+    if (backlogTitle?.trim()) {
+      this.updateBacklogItem(runId, {
+        title: backlogTitle.trim(),
+        bucket: backlogBucket || "next",
+        owner: "Worker",
+        sourceLink: link || null,
+        notes: backlogNotes || rule,
+        acceptanceCriteria: check ? [{ text: check, status: "pending" }] : [],
+      });
+      backlogNote = `[${backlogBucket}] ${backlogTitle.trim()}`;
+    }
+
+    let notified = false;
+    const consolidatorThreadId =
+      run.nodes.evaluator?.threads?.[0]?.threadId || null;
+    if (notifyConsolidator && run.mode === "live" && consolidatorThreadId) {
+      await notifyConsolidatorThread({
+        threadId: consolidatorThreadId,
+        title,
+        rule,
+        check,
+        backlogNote,
+        sourceLink: link || "",
+        env: this.env,
+      });
+      notified = true;
+    }
+
+    run.activeEdge = "thinking->consolidator";
+    this.recordEvent(
+      run,
+      "consolidated",
+      `Handed settled rule to Consolidator: "${title}"${notified ? " (notified)" : ""}`,
+    );
+    this.saveRun(run);
+    return { run, notified };
+  }
+
+  normalizeAcceptanceCriteria(list, existing = []) {
+    if (!Array.isArray(list)) return Array.isArray(existing) ? existing : [];
+    return list
+      .map((item, idx) => {
+        if (typeof item === "string") {
+          const text = item.trim();
+          if (!text) return null;
+          const prev = existing.find(
+            (e) => e.text.toLowerCase() === text.toLowerCase(),
+          );
+          return {
+            id: prev?.id || `ac-${crypto.randomUUID().slice(0, 6)}`,
+            text,
+            status: prev?.status || "pending",
+            evidence: prev?.evidence || "",
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        const text = String(item?.text || "").trim();
+        if (!text) return null;
+        const prev = item.id
+          ? existing.find((e) => e.id === item.id)
+          : existing.find((e) => e.text.toLowerCase() === text.toLowerCase());
+        const st = ["pending", "passed", "failed"].includes(item.status)
+          ? item.status
+          : prev?.status || "pending";
+        return {
+          id:
+            item.id ||
+            prev?.id ||
+            `ac-${idx + 1}-${crypto.randomUUID().slice(0, 4)}`,
+          text,
+          status: st,
+          evidence:
+            item.evidence !== undefined
+              ? String(item.evidence)
+              : prev?.evidence || "",
+          updatedAt: new Date().toISOString(),
+        };
+      })
+      .filter(Boolean);
+  }
+
+  updateBacklogItem(
+    runId,
+    {
+      id = null,
+      title,
+      bucket = "next",
+      owner = "Worker",
+      sourceLink = null,
+      notes = "",
+      acceptanceCriteria = undefined,
+    },
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.backlog = run.backlog || [];
+    const validBucket = ["active", "next", "deferred", "done"].includes(bucket)
+      ? bucket
+      : "next";
+
+    const existingIdx = id
+      ? run.backlog.findIndex((b) => b.id === id)
+      : run.backlog.findIndex(
+          (b) => b.title.toLowerCase() === String(title || "").toLowerCase(),
+        );
+
+    if (existingIdx >= 0) {
+      const prev = run.backlog[existingIdx];
+      run.backlog[existingIdx] = {
+        ...prev,
+        ...(title ? { title } : {}),
+        bucket: validBucket,
+        owner: owner || prev.owner,
+        sourceLink: sourceLink ?? prev.sourceLink,
+        notes: notes || prev.notes,
+        acceptanceCriteria:
+          acceptanceCriteria !== undefined
+            ? this.normalizeAcceptanceCriteria(
+                acceptanceCriteria,
+                prev.acceptanceCriteria || [],
+              )
+            : prev.acceptanceCriteria || [],
+        updatedAt: new Date().toISOString(),
+      };
+    } else {
+      run.backlog.push({
+        id: id || `bl-${crypto.randomUUID().slice(0, 6)}`,
+        title: title || "Untitled task",
+        bucket: validBucket,
+        owner,
+        sourceLink,
+        notes,
+        acceptanceCriteria: this.normalizeAcceptanceCriteria(
+          acceptanceCriteria || [],
+          [],
+        ),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    this.recordEvent(
+      run,
+      "backlog_updated",
+      `Roadmap [${validBucket}]: ${title || id}`,
+    );
+    this.saveRun(run);
+    return run;
+  }
+
+  updateTaskCriterion(
+    runId,
+    {
+      taskId,
+      criterionId = null,
+      text = "",
+      status = "pending",
+      evidence = undefined,
+      remove = false,
+    },
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const task = (run.backlog || []).find((b) => b.id === taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    task.acceptanceCriteria = task.acceptanceCriteria || [];
+
+    if (remove && criterionId) {
+      task.acceptanceCriteria = task.acceptanceCriteria.filter(
+        (c) => c.id !== criterionId,
+      );
+      task.updatedAt = new Date().toISOString();
+      this.saveRun(run);
+      return run;
+    }
+
+    const validStatus = ["pending", "passed", "failed"].includes(status)
+      ? status
+      : "pending";
+    const existing = criterionId
+      ? task.acceptanceCriteria.find((c) => c.id === criterionId)
+      : null;
+    if (existing) {
+      if (text?.trim()) existing.text = text.trim();
+      existing.status = validStatus;
+      if (evidence !== undefined) existing.evidence = String(evidence);
+      existing.updatedAt = new Date().toISOString();
+    } else {
+      if (!text?.trim())
+        throw new Error("Acceptance criterion text is required.");
+      task.acceptanceCriteria.push({
+        id: `ac-${crypto.randomUUID().slice(0, 6)}`,
+        text: text.trim(),
+        status: validStatus,
+        evidence: evidence ? String(evidence) : "",
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    task.updatedAt = new Date().toISOString();
+    this.recordEvent(
+      run,
+      "task_criterion_updated",
+      `Task "${task.title.slice(0, 40)}" check → ${validStatus}`,
+    );
+    this.saveRun(run);
+    return run;
+  }
+
+  upsertRisk(
+    runId,
+    {
+      id = null,
+      title,
+      detail = "",
+      severity = "medium",
+      status = "open",
+      owner = "Consolidator",
+      source = "Manual",
+      linkedTaskId = null,
+      resolutionNote = "",
+    },
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.risks = run.risks || [];
+
+    const validSev = ["high", "medium", "low"].includes(severity)
+      ? severity
+      : "medium";
+    const validStatus = [
+      "open",
+      "investigating",
+      "mitigating",
+      "resolved",
+    ].includes(status)
+      ? status
+      : "open";
+    const normTitle = String(title || "")
+      .trim()
+      .toLowerCase();
+
+    const idx = id
+      ? run.risks.findIndex((r) => r.id === id)
+      : normTitle
+        ? run.risks.findIndex((r) => r.title.trim().toLowerCase() === normTitle)
+        : -1;
+
+    const now = new Date().toISOString();
+    if (idx >= 0) {
+      const prev = run.risks[idx];
+      const nextStatus = status ? validStatus : prev.status;
+      const changed =
+        nextStatus !== prev.status ||
+        (resolutionNote && resolutionNote !== prev.resolutionNote);
+      const history = Array.isArray(prev.history) ? [...prev.history] : [];
+      if (changed) {
+        history.push({
+          at: now,
+          status: nextStatus,
+          note: resolutionNote || `Status changed to ${nextStatus}`,
+        });
+      }
+      run.risks[idx] = {
+        ...prev,
+        ...(title ? { title: title.trim() } : {}),
+        ...(detail ? { detail } : {}),
+        severity: severity ? validSev : prev.severity,
+        status: nextStatus,
+        owner: owner || prev.owner,
+        source: source || prev.source,
+        linkedTaskId:
+          linkedTaskId !== undefined && linkedTaskId !== null
+            ? linkedTaskId
+            : prev.linkedTaskId || null,
+        resolutionNote:
+          resolutionNote !== undefined && resolutionNote !== ""
+            ? resolutionNote
+            : prev.resolutionNote || "",
+        history,
+        updatedAt: now,
+      };
+    } else {
+      if (!title?.trim()) throw new Error("Risk title is required.");
+      run.risks.unshift({
+        id: id || `rk-${crypto.randomUUID().slice(0, 6)}`,
+        title: title.trim(),
+        detail: detail || "",
+        severity: validSev,
+        status: validStatus,
+        owner: owner || "Consolidator",
+        source: source || "Manual",
+        linkedTaskId: linkedTaskId || null,
+        resolutionNote: resolutionNote || "",
+        history: [
+          {
+            at: now,
+            status: validStatus,
+            note: resolutionNote || `Raised (${source || "Manual"})`,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    this.recordEvent(
+      run,
+      "risk_updated",
+      `Risk [${validStatus}]: ${title || id}`,
+    );
+    this.saveRun(run);
+    return run;
+  }
+
+  // ================= ON-REQUEST TEAM HEALTH AUDIT =================
+  async runHealthAudit(
+    runId,
+    { reason = "Manual audit requested", forceNotify = false } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (run.auditorRunning)
+      return {
+        run,
+        audit: (run.healthAudits || []).slice(-1)[0] || null,
+        skipped: true,
+      };
+
+    run.auditorRunning = true;
+    run.auditorError = null;
+    run.healthAudits = run.healthAudits || [];
+    this.recordEvent(
+      run,
+      "health_audit_start",
+      `Started Team Health Audit (${reason})`,
+    );
+    this.saveRun(run);
+
+    const webhookUrl =
+      this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
+    if (run.mode === "live" && webhookUrl) {
+      try {
+        await this.postToStudioWebhook({
+          action: "health_audit",
+          runId: run.id,
+          templateId: run.templateId,
+          title: run.title,
+          reason,
+          totalInterventions: (run.interventions || []).length,
+        });
+        this.recordEvent(
+          run,
+          "health_audit_dispatched",
+          "Dispatched Team Health Audit to orchestrator webhook.",
+        );
+        this.saveRun(run);
+        return { run, dispatched: true };
+      } catch (err) {
+        run.auditorRunning = false;
+        run.auditorError = err.message;
+        this.recordEvent(
+          run,
+          "health_audit_error",
+          `Health audit webhook failed: ${err.message}`,
+        );
+        this.saveRun(run);
+        throw err;
+      }
+    }
+
+    try {
+      const template = this.getTemplateForRun(run);
+      const prompt = buildHealthAuditorPrompt({
+        run,
+        reason,
+        config: this.config,
+        template,
+      });
+      const res = await this.invokeModelNode(run, {
+        stepId: `health-audit-${run.healthAudits.length + 1}`,
+        stepType: "auditor",
+        title: `Team Health Audit #${run.healthAudits.length + 1} · ${run.title.slice(0, 32)}`,
+        roleKey: "auditor",
+        prompt,
+        outputSchema: TEAM_HEALTH_SCHEMA,
+      });
+
+      return this.recordHealthAuditResult(runId, {
+        ...res.output,
+        reason,
+        threadId: res.threadId,
+        link: res.link,
+        model: res.model,
+        forceNotify,
+      });
+    } catch (err) {
+      run.auditorRunning = false;
+      run.auditorError = err.message;
+      this.recordEvent(
+        run,
+        "health_audit_error",
+        `Health audit failed: ${err.message}`,
+      );
+      this.saveRun(run);
+      throw err;
+    }
+  }
+
+  async recordHealthAuditResult(runId, payload) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.healthAudits = run.healthAudits || [];
+
+    const health = ["green", "amber", "red"].includes(payload.health)
+      ? payload.health
+      : "amber";
+    const entry = {
+      id: `ha-${run.healthAudits.length + 1}`,
+      at: new Date().toISOString(),
+      reason: payload.reason || "Team Health Audit",
+      interventionsAtAudit: (run.interventions || []).length,
+      threadId: payload.threadId || null,
+      link: payload.link || null,
+      model: payload.model || "Team Health Auditor",
+      health,
+      trajectory: payload.trajectory || "converging",
+      headline: payload.headline || "Team health audit completed.",
+      summary: payload.summary || "",
+      risks: Array.isArray(payload.risks) ? payload.risks : [],
+      recommendedAction: payload.recommendedAction || "",
+      notifyDirector: Boolean(payload.notifyDirector),
+      directorNotified: false,
+    };
+
+    run.healthAudits.push(entry);
+    run.healthStatus = health;
+    run.auditorRunning = false;
+    run.auditorError = null;
+    run.risks = run.risks || [];
+    for (const r of entry.risks) {
+      const exists = run.risks.some(
+        (x) =>
+          x.title.trim().toLowerCase() ===
+          String(r.title || "")
+            .trim()
+            .toLowerCase(),
+      );
+      if (!exists && r.title) {
+        this.upsertRisk(runId, {
+          title: r.title,
+          detail: r.detail || "",
+          severity: r.severity || "medium",
+          status: "open",
+          owner: "Consolidator",
+          source: `Health Audit #${run.healthAudits.length}`,
+        });
+      }
+    }
+    this.recordEvent(
+      run,
+      "health_audit_done",
+      `Team Health: ${health.toUpperCase()} (${entry.trajectory}) — ${entry.headline}`,
+    );
+    this.saveRun(run);
+    await this.checkStopConditions(run);
+    return { run, audit: entry };
+  }
+
+  refreshTeamSummary(runId, options) {
+    return refresh(this, this.getRun(runId), options);
+  }
+
+  ensureStopAndPauseState(run, { isLegacyAttached = false } = {}) {
+    if (!run.templateId)
+      run.templateId = this.config.defaultTemplate || "game-dev";
+    if (typeof run.paused !== "boolean") run.paused = run.status === "paused";
+    if (!("pausedAt" in run))
+      run.pausedAt = run.paused
+        ? run.updatedAt || new Date().toISOString()
+        : null;
+    if (!("pausedFromStatus" in run)) run.pausedFromStatus = null;
+    if (!("pausedReason" in run)) run.pausedReason = null;
+    if (typeof run.pausedAccumulatedMs !== "number")
+      run.pausedAccumulatedMs = 0;
+    if (!("stopReason" in run)) run.stopReason = null;
+    if (!Array.isArray(run.risks)) run.risks = [];
+
+    if (!run.stopBudget) {
+      const sc = resolveStopConditions(this.config, run.profile);
+      run.stopBudget = {
+        ...sc,
+        baselineInterventions: isLegacyAttached
+          ? (run.interventions || []).length
+          : 0,
+        baselineStartedAt: isLegacyAttached
+          ? new Date().toISOString()
+          : run.createdAt || new Date().toISOString(),
+        extendedCount: 0,
+      };
+    }
+    return run;
+  }
+
+  getStopGuardMetrics(run) {
+    this.ensureStopAndPauseState(run);
+    const sb = run.stopBudget;
+    const steersUsed = Math.max(
+      0,
+      (run.interventions || []).length - Number(sb.baselineInterventions || 0),
+    );
+    const steersMax = Math.max(1, Number(sb.maxInterventions || 25));
+
+    const startMs = Date.parse(
+      sb.baselineStartedAt || run.createdAt || new Date().toISOString(),
+    );
+    const refNow =
+      run.paused && run.pausedAt ? Date.parse(run.pausedAt) : Date.now();
+    const activeMs = Math.max(
+      0,
+      refNow - startMs - Number(run.pausedAccumulatedMs || 0),
+    );
+    const minutesUsed = Math.floor(activeMs / 60_000);
+    const minutesMax = Math.max(1, Number(sb.maxRunMinutes || 120));
+
+    const trace = run.traceability || [];
+    const backlog = run.backlog || [];
+    const allCriteriaProven =
+      trace.length > 0 && trace.every((t) => t.status === "proven");
+    const allBacklogDone =
+      backlog.length > 0 &&
+      backlog.every((b) => b.bucket === "done" || b.bucket === "deferred");
+
+    let pressure = "ok";
+    if (
+      run.stopReason ||
+      run.healthStatus === "red" ||
+      steersUsed >= steersMax ||
+      minutesUsed >= minutesMax
+    ) {
+      pressure = "tripped";
+    } else if (
+      steersUsed / steersMax >= 0.8 ||
+      minutesUsed / minutesMax >= 0.8 ||
+      run.healthStatus === "amber"
+    ) {
+      pressure = "warn";
+    }
+
+    return {
+      steersUsed,
+      steersMax,
+      minutesUsed,
+      minutesMax,
+      stopOnRedHealth: sb.stopOnRedHealth !== false,
+      requireReviewBeforeNextCycle: sb.requireReviewBeforeNextCycle !== false,
+      allCriteriaProven,
+      allBacklogDone,
+      extendedCount: Number(sb.extendedCount || 0),
+      pressure,
+    };
+  }
+
+  async dispatchLiveTeamControl(run, action, extra = {}) {
+    const webhookUrl =
+      this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
+    if (
+      run.mode !== "live" ||
+      !webhookUrl ||
+      (run.options?.observer && !run.options.attachedThreadId)
+    )
+      return false;
+    const workerThreadId =
+      run.options?.attachedThreadId ||
+      run.nodes?.loops?.threads?.[0]?.threadId ||
+      null;
+    const reviewerThreadId =
+      run.nodes?.evaluator?.threads?.[0]?.threadId || null;
+    const scheduleIds = Array.isArray(run.options?.boundScheduleIds)
+      ? run.options.boundScheduleIds
+      : [];
+    return this.postToStudioWebhook({
+      action,
+      runId: run.id,
+      title: run.title,
+      workerThreadId,
+      reviewerThreadId,
+      scheduleIds,
+      ...extra,
+    });
+  }
+
+  async pauseTeam(
+    runId,
+    { reason = "Paused by lead", stopReason = null, interruptLive = true } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+
+    const alreadyPaused = run.paused && run.status === "paused";
+    if (!alreadyPaused) {
+      run.pausedFromStatus =
+        run.status === "paused"
+          ? run.pausedFromStatus || "running"
+          : run.status;
+      run.pausedAt = new Date().toISOString();
+    }
+    run.paused = true;
+    run.status = "paused";
+    run.pausedReason = reason;
+    if (stopReason) run.stopReason = stopReason;
+    run.lastTransition = stopReason
+      ? `${stopReason.title} — awaiting alignment`
+      : `Paused — ${reason}`;
+
+    if (this.attachedMonitors.has(runId)) {
+      clearInterval(this.attachedMonitors.get(runId));
+      this.attachedMonitors.delete(runId);
+    }
+
+    if (!alreadyPaused) {
+      this.recordCheckpoint(
+        run,
+        stopReason
+          ? `Stopped · ${stopReason.title}`
+          : "Paused (Progress Preserved)",
+      );
+      this.recordEvent(
+        run,
+        stopReason ? "deliberate_stop" : "team_paused",
+        stopReason
+          ? `${stopReason.title}: ${stopReason.detail}`
+          : `Team paused cleanly (${reason}). Progress preserved.`,
+      );
+    }
+
+    let liveDispatched = false;
+    if (interruptLive && run.mode === "live") {
+      try {
+        liveDispatched = await this.dispatchLiveTeamControl(run, "pause_team", {
+          reason,
+        });
+      } catch (err) {
+        this.recordEvent(
+          run,
+          "live_pause_warn",
+          `Live pause webhook warning: ${err.message}`,
+        );
+      }
+    }
+
+    this.saveRun(run);
+    return { run, liveDispatched };
+  }
+
+  async resumeTeam(runId, { resumeNote = "", resumeLive = true } = {}) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+
+    if (run.pausedAt) {
+      run.pausedAccumulatedMs =
+        Number(run.pausedAccumulatedMs || 0) +
+        Math.max(0, Date.now() - Date.parse(run.pausedAt));
+    }
+
+    const prevStatus = run.pausedFromStatus;
+    run.paused = false;
+    run.pausedAt = null;
+    run.pausedReason = null;
+    run.stopReason = null;
+    run.pausedFromStatus = null;
+
+    if (prevStatus === "waiting_human") run.status = "waiting_human";
+    else if (run.status !== "completed") run.status = "running";
+
+    run.lastTransition = resumeNote
+      ? `Resumed — ${resumeNote}`
+      : "Team resumed from preserved checkpoint";
+    this.recordEvent(
+      run,
+      "team_resumed",
+      `Workflow resumed${resumeNote ? `: ${resumeNote}` : "."}`,
+    );
+
+    let liveDispatched = false;
+    const isAttachedLive =
+      run.mode === "live" &&
+      run.options?.attachedThreadId &&
+      run.options?.attachedNodeId &&
+      run.nodes?.[run.options.attachedNodeId]?.status === "running";
+
+    if (isAttachedLive) {
+      if (resumeLive) {
+        try {
+          liveDispatched = await this.dispatchLiveTeamControl(
+            run,
+            "resume_team",
+            { resumeNote },
+          );
+        } catch (err) {
+          this.recordEvent(
+            run,
+            "live_resume_warn",
+            `Live resume webhook warning: ${err.message}`,
+          );
+        }
+      }
+      this.saveRun(run);
+      this.startAttachedMonitor(
+        run.id,
+        run.options.attachedNodeId,
+        run.options.attachedThreadId,
+      );
+      return { run, liveDispatched };
+    }
+
+    this.saveRun(run);
+    if (
+      run.status === "running" &&
+      !run.options?.isDemo &&
+      !run.options?.observer
+    ) {
+      await this.advance(runId);
+    }
+    return { run, liveDispatched };
+  }
+
+  async extendStopBudget(
+    runId,
+    { addInterventions = 10, addMinutes = 60, resumeNote = "" } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+
+    const addI = Math.max(0, Number(addInterventions) || 0);
+    const addM = Math.max(0, Number(addMinutes) || 0);
+    const metrics = this.getStopGuardMetrics(run);
+
+    run.stopBudget.maxInterventions =
+      Math.max(run.stopBudget.maxInterventions, metrics.steersUsed) + addI;
+    run.stopBudget.maxRunMinutes =
+      Math.max(run.stopBudget.maxRunMinutes, metrics.minutesUsed) + addM;
+    run.stopBudget.extendedCount =
+      Number(run.stopBudget.extendedCount || 0) + 1;
+    if (run.stopReason?.kind === "red_health") {
+      run.stopBudget.acknowledgedRedAuditId =
+        (run.healthAudits || []).slice(-1)[0]?.id || null;
+    }
+
+    this.recordEvent(
+      run,
+      "budget_extended",
+      `Extended stop budget (+${addI} steers, +${addM}m).`,
+    );
+    this.saveRun(run);
+    return this.resumeTeam(runId, {
+      resumeNote:
+        resumeNote || `Budget extended (+${addI} steers / +${addM}m).`,
+    });
+  }
+
+  async freezeForReview(
+    runId,
+    { reason = "Frozen for human review & alignment" } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+    const template = this.getTemplateForRun(run);
+
+    if (this.attachedMonitors.has(runId)) {
+      clearInterval(this.attachedMonitors.get(runId));
+      this.attachedMonitors.delete(runId);
+    }
+
+    let liveDispatched = false;
+    if (run.mode === "live") {
+      try {
+        liveDispatched = await this.dispatchLiveTeamControl(run, "pause_team", {
+          reason,
+        });
+      } catch (err) {
+        this.recordEvent(
+          run,
+          "live_pause_warn",
+          `Live freeze webhook warning: ${err.message}`,
+        );
+      }
+    }
+
+    run.paused = false;
+    run.pausedAt = null;
+    run.pausedReason = null;
+    run.currentNode = "gate_review";
+    run.nodes.gate_review.status = "waiting_human";
+    run.nodes.gate_review.startedAt =
+      run.nodes.gate_review.startedAt || new Date().toISOString();
+    run.status = "waiting_human";
+    run.stopReason = {
+      kind: "convergence_review",
+      title: `${template.humanReviewLabel || "Review"} & Alignment Required`,
+      detail: reason,
+      at: new Date().toISOString(),
+    };
+    run.lastTransition = `Frozen for ${template.humanReviewLabel || "Review"} & Alignment`;
+    this.recordCheckpoint(
+      run,
+      `Frozen for ${template.humanReviewLabel || "Review"}`,
+    );
+    this.recordEvent(
+      run,
+      "frozen_review",
+      `Workflow stopped cleanly for ${template.humanReviewLabel || "review"}: ${reason}`,
+    );
+    this.saveRun(run);
+    return { run, liveDispatched };
+  }
+
+  async checkStopConditions(run) {
+    this.ensureStopAndPauseState(run);
+    if (
+      run.paused ||
+      run.status === "completed" ||
+      run.status === "waiting_human"
+    )
+      return null;
+
+    const m = this.getStopGuardMetrics(run);
+    const latestAudit = (run.healthAudits || []).slice(-1)[0] || null;
+
+    if (
+      m.stopOnRedHealth &&
+      run.healthStatus === "red" &&
+      (!latestAudit || run.stopBudget.acknowledgedRedAuditId !== latestAudit.id)
+    ) {
+      const stopReason = {
+        kind: "red_health",
+        title: "Stopped — Team Health is RED",
+        detail:
+          latestAudit?.headline ||
+          "Team Health Auditor flagged critical drift or stall. Align before spending more tokens.",
+        at: new Date().toISOString(),
+        metrics: m,
+      };
+      await this.pauseTeam(run.id, {
+        reason: stopReason.title,
+        stopReason,
+        interruptLive: true,
+      });
+      return stopReason;
+    }
+
+    if (m.steersUsed >= m.steersMax) {
+      const stopReason = {
+        kind: "steer_limit",
+        title: `Stopped — Steer cap reached (${m.steersUsed}/${m.steersMax})`,
+        detail:
+          "The team reached its steer budget without closing out. Align, extend the budget, or freeze for review.",
+        at: new Date().toISOString(),
+        metrics: m,
+      };
+      await this.pauseTeam(run.id, {
+        reason: stopReason.title,
+        stopReason,
+        interruptLive: true,
+      });
+      return stopReason;
+    }
+
+    if (m.minutesUsed >= m.minutesMax) {
+      const stopReason = {
+        kind: "time_limit",
+        title: `Stopped — Run-time cap reached (${m.minutesUsed}m/${m.minutesMax}m)`,
+        detail:
+          "Active wall-clock cap reached so work never drifts indefinitely. Review progress or extend the cap.",
+        at: new Date().toISOString(),
+        metrics: m,
+      };
+      await this.pauseTeam(run.id, {
+        reason: stopReason.title,
+        stopReason,
+        interruptLive: true,
+      });
+      return stopReason;
+    }
+
+    if (
+      m.requireReviewBeforeNextCycle &&
+      m.allCriteriaProven &&
+      m.allBacklogDone
+    ) {
+      await this.freezeForReview(run.id, {
+        reason:
+          "All declared criteria are proven and active roadmap items are done — human review required before starting the next cycle.",
+      });
+      return run.stopReason;
+    }
+
+    return null;
+  }
+
+  maybeTriggerGreaterLoop(run) {
+    const gl = this.config.greaterLoop;
+    if (
+      !gl?.enabled ||
+      gl.autoTrigger !== true ||
+      run.auditorRunning ||
+      run.paused
+    )
+      return;
+    const totalIvs = (run.interventions || []).length;
+    const lastAudit = (run.healthAudits || []).slice(-1)[0];
+    const lastIvs = lastAudit?.interventionsAtAudit || 0;
+    const minMs = (gl.minIntervalMinutes || 30) * 60_000;
+    const elapsedOk =
+      !lastAudit || Date.now() - Date.parse(lastAudit.at) >= minMs;
+    if (totalIvs - lastIvs >= (gl.everyInterventions || 10) && elapsedOk) {
+      this.runHealthAudit(run.id, {
+        reason: `Greater loop triggered (${totalIvs - lastIvs} new steers)`,
+      }).catch(() => {});
+    }
+  }
+
+  // ================= LIVE THREAD MONITOR & PERSISTENCE =================
+  startAttachedMonitor(runId, nodeId, threadId, intervalMs = 15000) {
+    if (this.attachedMonitors.has(runId))
+      clearInterval(this.attachedMonitors.get(runId));
+
+    const tick = async () => {
+      const run = this.runs.get(runId);
+      if (!run || run.paused) {
+        clearInterval(this.attachedMonitors.get(runId));
+        this.attachedMonitors.delete(runId);
+        return;
+      }
+      try {
+        const reviewerThreadId =
+          run.nodes.evaluator?.threads?.[0]?.threadId || null;
+        const snap = await fetchThreadInterventions(threadId, {
+          reviewerThreadId,
+          env: this.env,
+        });
+        const node = run.nodes[nodeId];
+        const prevItems = node.output?.[0]?.metrics?.items;
+        const prevInterventions = (run.interventions || []).length;
+        const branch =
+          snap.branch || this.config.orchestrator?.baseBranch || "main";
+        const summary = "Attached worker: " + snap.status;
+
+        if (run.paused) return;
+        observe(
+          run,
+          snap.latestText?.slice(0, 600),
+          snap.interventions
+            .findLast((i) => i.actor === "reviewer")
+            ?.challenge?.slice(0, 600),
+        );
+        run.interventions = snap.interventions.map(
+          ({ position, actor, state }) => ({ position, actor, state }),
+        );
+        if (run.interventions.length > prevInterventions) {
+          const newest = run.interventions[run.interventions.length - 1];
+          this.recordEvent(
+            run,
+            "intervention",
+            `${newest.actor} intervened (#${newest.position})`,
+          );
+          this.maybeTriggerGreaterLoop(run);
+        }
+
+        node.output = [
+          {
+            sliceId: "active-slice",
+            status: snap.status === "completed" ? "ready_for_gate" : "running",
+            commitSha: "HEAD",
+            branch,
+            summary,
+            metrics: {
+              branch,
+              items: snap.itemCount,
+              interventions: run.interventions.length,
+              status: snap.status,
+            },
+            caveats: [],
+          },
+        ];
+
+        if (snap.itemCount !== prevItems) {
+          this.recordEvent(run, "live_progress", "Worker activity changed");
+        }
+
+        if (node.status === "running" && snap.status === "completed") {
+          node.status = "passed";
+          node.finishedAt = new Date().toISOString();
+          run.context.generatorResults = [
+            { threadId, link: snap.link, output: node.output[0] },
+          ];
+          run.activeEdge = "loops->det_gate";
+          run.currentNode = "det_gate";
+          run.lastTransition = "Implementation finished → Automated Harness";
+          this.recordCheckpoint(run, "Implementation Finished");
+          clearInterval(this.attachedMonitors.get(runId));
+          this.attachedMonitors.delete(runId);
+
+          if (run.options.autoAdvanceOnComplete) {
+            this.saveRun(run);
+            this.advance(runId).catch(() => {});
+            return;
+          }
+          run.status = "paused";
+        } else if (
+          node.status === "running" &&
+          ["failed", "cancelled", "interrupted"].includes(snap.status)
+        ) {
+          if (run.paused) {
+            clearInterval(this.attachedMonitors.get(runId));
+            this.attachedMonitors.delete(runId);
+            this.saveRun(run);
+            return;
+          }
+          node.status = "failed";
+          node.error = `Attached thread ended with status: ${snap.status}`;
+          node.finishedAt = new Date().toISOString();
+          run.status = "failed";
+          clearInterval(this.attachedMonitors.get(runId));
+          this.attachedMonitors.delete(runId);
+        }
+
+        this.saveRun(run);
+        await this.checkStopConditions(run);
+      } catch (err) {
+        this.recordEvent(
+          run,
+          "monitor_warn",
+          `Live thread poll warning: ${err.message}`,
+        );
+      }
+    };
+
+    const handle = setInterval(tick, intervalMs);
+    handle.unref?.();
+    this.attachedMonitors.set(runId, handle);
+    tick();
+  }
+
+  loadExistingRuns() {
+    for (const file of fs.readdirSync(this.runsDir)) {
+      if (!file.endsWith(".json") || file.startsWith(".")) continue;
+      try {
+        const data = JSON.parse(
+          fs.readFileSync(path.join(this.runsDir, file), "utf8"),
+        );
+        if (data?.id) {
+          const isAttachedLive =
+            data.mode === "live" &&
+            data.options?.attachedThreadId &&
+            data.options?.attachedNodeId &&
+            data.nodes?.[data.options.attachedNodeId]?.status === "running";
+          this.ensureStopAndPauseState(data, {
+            isLegacyAttached: isAttachedLive,
+          });
+          if (
+            data.status === "running" &&
+            !isAttachedLive &&
+            !data.options?.isDemo &&
+            !data.options?.observer
+          ) {
+            data.status = "paused";
+            data.paused = true;
+          }
+          data.summarizerRunning = false;
+          this.runs.set(data.id, data);
+          if (data.summaryPending) schedule(this, data);
+          if (isAttachedLive && !data.paused) {
+            this.startAttachedMonitor(
+              data.id,
+              data.options.attachedNodeId,
+              data.options.attachedThreadId,
+            );
+          }
+        }
+      } catch {
+        // ignore corrupt file
+      }
+    }
+  }
+
+  saveRun(run) {
+    if (!/^[a-zA-Z0-9_-]{1,120}$/.test(run.id)) throw Error("Invalid run ID");
+    schedule(this, run);
+    run.updatedAt = new Date().toISOString();
+    const file = path.join(this.runsDir, run.id + ".json");
+    const tmp = file + "." + process.pid + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(run, null, 2));
+    fs.renameSync(tmp, file);
+    this.emit("run:update", this.summarizeRun(run));
+  }
+
+  listRuns() {
+    return [...this.runs.values()]
+      .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))
+      .map((r) => this.summarizeRun(r));
+  }
+
+  getRun(runId) {
+    return this.runs.get(runId) || null;
+  }
+
+  summarizeRun(run) {
+    return {
+      id: run.id,
+      templateId: run.templateId || this.config.defaultTemplate || "game-dev",
+      title: run.title,
+      goal: run.goal,
+      mode: run.mode,
+      profile: run.profile || this.config.defaultProfile || "lean",
+      status: run.status,
+      currentNode: run.currentNode,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+      counters: run.counters,
+      activeEdge: run.activeEdge,
+      lastTransition: run.lastTransition,
+      historyCount: run.history.length,
+      interventionsCount: (run.interventions || []).length,
+      traceabilityCount: (run.traceability || []).length,
+      backlogCount: (run.backlog || []).length,
+      openRisksCount: (run.risks || []).filter((r) => r.status !== "resolved")
+        .length,
+      activeThinkingCount: (run.thinkingThreads || []).filter(
+        (t) => t.status === "running",
+      ).length,
+      healthStatus: run.healthStatus || "unknown",
+      healthAuditsCount: (run.healthAudits || []).length,
+      paused: Boolean(run.paused),
+      pausedReason: run.pausedReason || null,
+      stopReason: run.stopReason || null,
+      stopGuard: this.getStopGuardMetrics(run),
+      teamSummary: run.teamSummary || null,
+      workspaceLock: this.workspaceLock.status(),
+    };
+  }
+
+  createRun({
+    title,
+    goal,
+    designQuestions,
+    templateId = null,
+    mode = "dry-run",
+    profile = null,
+    options = {},
+  }) {
+    const template = resolveTemplate(
+      this.templates,
+      templateId,
+      this.config.defaultTemplate || "game-dev",
+    );
+    if (
+      mode === "live" &&
+      (!this.config.harness?.verifyCommand?.trim() ||
+        !this.config.orchestrator?.projectId)
+    )
+      throw Error(
+        "Set orchestrator.projectId and harness.verifyCommand before starting a live workflow.",
+      );
+    const id = `run-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 6)}`;
+    const nodes = {};
+    for (const nid of NODE_IDS) nodes[nid] = defaultNodeState();
+    const prof = resolveProfile(this.config, profile);
+    const defaultPreset = template.presets?.[0] || {
+      title: "New Milestone",
+      goal: "Deliver verified milestone.",
+      designQuestions: [],
+    };
+    const questions = Array.isArray(designQuestions)
+      ? designQuestions.map((s) => s.trim()).filter(Boolean)
+      : defaultPreset.designQuestions || [];
+    const skipDesign = questions.length === 0;
+    if (skipDesign) {
+      nodes.design.status = "skipped";
+      nodes.design.output = {
+        skipped: true,
+        reason:
+          "No open design questions — jumped straight to Brief to save tokens.",
+      };
+    }
+
+    const run = {
+      id,
+      templateId: template.id,
+      title: title || defaultPreset.title,
+      goal: goal || defaultPreset.goal,
+      designQuestions: questions,
+      mode: mode === "live" ? "live" : "dry-run",
+      profile: prof.id,
+      options,
+      status: "idle",
+      paused: false,
+      pausedAt: null,
+      pausedFromStatus: null,
+      pausedReason: null,
+      pausedAccumulatedMs: 0,
+      stopReason: null,
+      stopBudget: {
+        ...prof.stopConditions,
+        baselineInterventions: 0,
+        baselineStartedAt: new Date().toISOString(),
+        extendedCount: 0,
+        ...(options.stopBudget || {}),
+      },
+      currentNode: skipDesign ? "contract" : "design",
+      activeEdge: null,
+      lastTransition: skipDesign
+        ? "Design skipped (0 questions) → Contract"
+        : null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      counters: {
+        loopRetries: 0,
+        evaluatorRuns: 0,
+        evaluatorRevisions: 0,
+        architectReplans: 0,
+        detGateRuns: 0,
+      },
+      context: {
+        designMemos: skipDesign ? [] : null,
+        contract: null,
+        humanDesignFeedback: null,
+        architectPlan: null,
+        generatorResults: null,
+        hardFail: null,
+        evaluatorCritique: null,
+        previousRejection: null,
+        gateManifest: null,
+        evaluatorVerdict: null,
+        deliveryResult: null,
+        reviewFeedback: null,
+        revertedBranches: [],
+        controlThreadId: null,
+        controlThreadLink: null,
+      },
+      nodes,
+      interventions: [],
+      traceability: [],
+      backlog: [],
+      risks: [],
+      thinkingThreads: [],
+      healthStatus: "unknown",
+      healthAudits: [],
+      auditorRunning: false,
+      auditorError: null,
+      teamSummary: null,
+      summarizerRunning: false,
+      events: [],
+      history: [],
+    };
+
+    this.recordEvent(
+      run,
+      "run_created",
+      `Created ${run.mode} run "${run.title}" (${template.name} · ${prof.label})`,
+    );
+    this.runs.set(id, run);
+    this.saveRun(run);
+    return run;
+  }
+
+  recordEvent(run, type, message, data = null) {
+    const ev = {
+      id: run.events.length + 1,
+      at: new Date().toISOString(),
+      type,
+      node: run.currentNode,
+      message,
+      data,
+    };
+    run.events.push(ev);
+    this.emit("event", { runId: run.id, event: ev });
+  }
+
+  recordCheckpoint(run, label) {
+    run.history.push({
+      index: run.history.length,
+      at: new Date().toISOString(),
+      label,
+      currentNode: run.currentNode,
+      status: run.status,
+      counters: clone(run.counters),
+      context: clone(run.context),
+      nodes: clone(run.nodes),
+    });
+  }
+
+  rewindRun(runId, checkpointIndex) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (!run.paused) throw Error("Pause before rewinding");
+    if (this.activeExecutions.has(runId))
+      throw new Error("Cannot rewind while run is actively executing.");
+    const snap = run.history[checkpointIndex];
+    if (!snap) throw new Error(`Invalid checkpoint index: ${checkpointIndex}`);
+
+    run.currentNode = snap.currentNode;
+    run.status = "paused";
+    run.paused = true;
+    run.pausedFromStatus = snap.status;
+    run.counters = clone(snap.counters);
+    run.context = clone(snap.context);
+    run.nodes = clone(snap.nodes);
+    run.activeEdge = null;
+    run.history = run.history.slice(0, checkpointIndex + 1);
+    this.recordEvent(
+      run,
+      "rewind",
+      `Rewound run to checkpoint #${checkpointIndex} (${snap.label})`,
+    );
+    this.saveRun(run);
+    return run;
+  }
+
+  async resolveHumanGate(runId, { action, notes = "", editedContract = null }) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    if (run.paused || run.status !== "waiting_human")
+      throw new Error(
+        `Run ${runId} is not waiting at a human gate (status=${run.status}).`,
+      );
+
+    if (run.currentNode === "gate_design") {
+      if (action === "approve") {
+        if (editedContract) {
+          run.context.contract = editedContract;
+          run.nodes.contract.output = editedContract;
+        }
+        run.nodes.gate_design.status = "passed";
+        run.nodes.gate_design.finishedAt = new Date().toISOString();
+        run.nodes.gate_design.output = { decision: "approved", notes };
+        run.activeEdge = "gate_design->architect";
+        run.lastTransition = "Milestone Contract approved → Architect";
+        run.currentNode = "architect";
+        this.recordEvent(
+          run,
+          "human_approved",
+          `Design contract approved${notes ? `: ${notes}` : ""}`,
+        );
+        this.recordCheckpoint(run, "After Design Approval");
+        this.saveRun(run);
+        return this.advance(runId);
+      }
+      if (action === "revise") {
+        run.context.humanDesignFeedback = notes || "Refine scope and checks.";
+        run.nodes.gate_design.status = "revising";
+        run.nodes.gate_design.output = { decision: "revise", notes };
+        run.activeEdge = "gate_design->contract";
+        run.lastTransition = "Revision requested → Contract Synthesizer";
+        run.currentNode = "contract";
+        this.recordEvent(
+          run,
+          "human_revise",
+          `Design revision requested: ${run.context.humanDesignFeedback}`,
+        );
+        this.saveRun(run);
+        return this.advance(runId);
+      }
+      throw new Error(`Unsupported action for gate_design: ${action}`);
+    }
+
+    if (run.currentNode === "gate_review") {
+      if (action === "accept") {
+        run.nodes.gate_review.status = "passed";
+        run.nodes.gate_review.finishedAt = new Date().toISOString();
+        run.nodes.gate_review.output = { decision: "accepted", notes };
+        for (const slice of run.context.architectPlan?.slices || []) {
+          const task = run.backlog.find((b) => b.id === "slice-" + slice.id);
+          if (task?.bucket === "active")
+            task.bucket =
+              slice.id === run.context.evaluatorVerdict?.winningSliceId
+                ? "done"
+                : "deferred";
+        }
+        run.status = "completed";
+        run.paused = false;
+        run.stopReason = null;
+        run.activeEdge = null;
+        run.lastTransition = "Milestone accepted";
+        this.recordEvent(
+          run,
+          "milestone_completed",
+          `Milestone accepted${notes ? `: ${notes}` : ""}`,
+        );
+        this.recordCheckpoint(run, "Milestone Accepted");
+        this.saveRun(run);
+        return run;
+      }
+      if (action === "feedback") {
+        run.context.reviewFeedback = notes || "Iterate on next cycle.";
+        run.context.humanDesignFeedback = run.context.reviewFeedback;
+        run.nodes.gate_review.status = "revising";
+        run.nodes.gate_review.output = {
+          decision: "next_cycle",
+          notes: run.context.reviewFeedback,
+        };
+        for (const nid of [
+          "design",
+          "contract",
+          "gate_design",
+          "architect",
+          "loops",
+          "det_gate",
+          "evaluator",
+          "delivery",
+        ]) {
+          run.nodes[nid] = defaultNodeState();
+        }
+        run.counters.loopRetries = 0;
+        run.counters.evaluatorRevisions = 0;
+        run.counters.architectReplans = 0;
+        run.paused = false;
+        run.pausedAt = null;
+        run.pausedAccumulatedMs = 0;
+        run.stopReason = null;
+        if (run.stopBudget) {
+          run.stopBudget.baselineInterventions = (
+            run.interventions || []
+          ).length;
+          run.stopBudget.baselineStartedAt = new Date().toISOString();
+          run.stopBudget.acknowledgedRedAuditId = null;
+        }
+        run.activeEdge = "gate_review->design";
+        run.lastTransition = "Review feedback → Next milestone cycle";
+        run.currentNode = "design";
+        this.recordEvent(
+          run,
+          "review_feedback",
+          `Next cycle triggered: ${run.context.reviewFeedback}`,
+        );
+        this.recordCheckpoint(run, "Next Cycle Seeded");
+        this.saveRun(run);
+        return this.advance(runId);
+      }
+      throw new Error(`Unsupported action for gate_review: ${action}`);
+    }
+
+    throw new Error(`Unexpected human gate node: ${run.currentNode}`);
+  }
+
+  async invokeModelNode(
+    run,
+    {
+      stepId,
+      stepType,
+      title,
+      roleKey,
+      prompt,
+      outputSchema,
+      workspaceStrategy,
+      extra = {},
+    },
+  ) {
+    const prof = resolveProfile(this.config, run.profile);
+    const template = this.getTemplateForRun(run);
+    const effectiveConfig = {
+      ...this.config,
+      budgets: prof.budgets,
+      orchestrator: {
+        ...(this.config.orchestrator || {}),
+        models: prof.models,
+      },
+    };
+    if (run.mode === "live") {
+      return runLiveNode({
+        config: effectiveConfig,
+        runId: run.id,
+        stepId,
+        title,
+        roleKey,
+        prompt,
+        outputSchema,
+        workspaceStrategy,
+        env: this.env,
+      });
+    }
+    return runDryNode({
+      stepType,
+      payload: { title, roleKey, maxSlices: prof.maxSlices, ...extra },
+      run,
+      config: effectiveConfig,
+      template,
+    });
+  }
+
+  async advance(runId) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+    if (run.paused || run.options?.observer) return run;
+    if (this.activeExecutions.has(runId)) return run;
+
+    this.activeExecutions.add(runId);
+    run.status = "running";
+    this.saveRun(run);
+
+    try {
+      while (run.status === "running" && !run.paused) {
+        const stopped = await this.checkStopConditions(run);
+        if (stopped || run.paused || run.status !== "running") break;
+
+        const nodeId = run.currentNode;
+        if (nodeId === "gate_design" || nodeId === "gate_review") {
+          run.nodes[nodeId].status = "waiting_human";
+          run.nodes[nodeId].startedAt =
+            run.nodes[nodeId].startedAt || new Date().toISOString();
+          run.status = "waiting_human";
+
+          if (run.mode === "live") {
+            try {
+              const gateThread = await openHumanGateThread({
+                config: this.config,
+                template: this.getTemplateForRun(run),
+                run,
+                gateNodeId: nodeId,
+                env: this.env,
+              });
+              if (gateThread?.threadId) {
+                run.context.controlThreadId = gateThread.threadId;
+                run.context.controlThreadLink = gateThread.link;
+                run.nodes[nodeId].threads.push(gateThread);
+              }
+            } catch (err) {
+              this.recordEvent(
+                run,
+                "gate_thread_warn",
+                `Could not auto-open gate thread: ${err.message}`,
+              );
+            }
+          }
+
+          this.recordEvent(
+            run,
+            "waiting_human",
+            `Waiting for human lead (${nodeId}).`,
+          );
+          this.recordCheckpoint(run, `Waiting at ${nodeId}`);
+          this.saveRun(run);
+          break;
+        }
+
+        await this.executeNode(run, nodeId);
+      }
+    } catch (err) {
+      run.status = "failed";
+      const cur = run.nodes[run.currentNode];
+      if (cur) {
+        cur.status = "failed";
+        cur.error = err.message;
+        cur.finishedAt = new Date().toISOString();
+      }
+      this.recordEvent(
+        run,
+        "error",
+        `Node ${run.currentNode} failed: ${err.message}`,
+      );
+      this.saveRun(run);
+    } finally {
+      this.activeExecutions.delete(runId);
+    }
+    return run;
+  }
+
+  async executeNode(run, nodeId) {
+    const node = run.nodes[nodeId];
+    const template = this.getTemplateForRun(run);
+    node.status = "running";
+    node.startedAt = new Date().toISOString();
+    node.error = null;
+    node.attempts += 1;
+    this.recordEvent(
+      run,
+      "node_start",
+      `Started node: ${nodeId} (attempt ${node.attempts})`,
+    );
+    this.saveRun(run);
+
+    if (nodeId === "design") {
+      const results = await Promise.all(
+        run.designQuestions.map((topic, idx) =>
+          this.invokeModelNode(run, {
+            stepId: `design-${idx + 1}`,
+            stepType: "design",
+            title: `Design · ${topic.slice(0, 42)}`,
+            roleKey: "design",
+            prompt: buildDesignMemoPrompt({
+              topic,
+              milestoneGoal: run.goal,
+              config: this.config,
+              template,
+            }),
+            outputSchema: DESIGN_MEMO_SCHEMA,
+            extra: { topic },
+          }),
+        ),
+      );
+      node.threads = results.map((r) => ({
+        threadId: r.threadId,
+        link: r.link,
+        model: r.model,
+      }));
+      node.output = results.map((r) => r.output);
+      node.status = "passed";
+      node.finishedAt = new Date().toISOString();
+      run.context.designMemos = node.output;
+      run.activeEdge = "design->contract";
+      run.lastTransition = `${results.length} exploration memo(s) completed → Contract`;
+      run.currentNode = "contract";
+      this.recordCheckpoint(run, "After Exploration Fan-Out");
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "contract") {
+      const res = await this.invokeModelNode(run, {
+        stepId: `contract-${node.attempts}`,
+        stepType: "contract",
+        title: `Milestone Contract · ${run.title.slice(0, 36)}`,
+        roleKey: "planner",
+        prompt: buildContractPrompt({
+          milestoneTitle: run.title,
+          milestoneGoal: [run.goal, run.context.humanDesignFeedback]
+            .filter(Boolean)
+            .join("\nRevision requested: "),
+          designMemos: run.context.designMemos,
+          config: this.config,
+          template,
+        }),
+        outputSchema: MILESTONE_CONTRACT_SCHEMA,
+        extra: { humanFeedback: run.context.humanDesignFeedback },
+      });
+      node.threads.push({
+        threadId: res.threadId,
+        link: res.link,
+        model: res.model,
+      });
+      node.output = res.output;
+      node.status = "passed";
+      node.finishedAt = new Date().toISOString();
+      run.context.contract = res.output;
+      run.traceability = run.traceability.filter((t) => !t.fromContract);
+      for (const [i, c] of (res.output.preRegisteredChecks || []).entries()) {
+        run.traceability.push({
+          id: "check-" + i,
+          fromContract: true,
+          title: c.name,
+          rule: c.expectedDirection,
+          check: c.matchedControl,
+          status: "open",
+        });
+      }
+      run.activeEdge = "contract->gate_design";
+      run.lastTransition = "Milestone Contract synthesized → Sign-Off Gate";
+      run.currentNode = "gate_design";
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "architect") {
+      const prof = resolveProfile(this.config, run.profile);
+      const res = await this.invokeModelNode(run, {
+        stepId: `architect-${node.attempts}`,
+        stepType: "architect",
+        title: `Architecture Slice · ${run.title.slice(0, 36)}`,
+        roleKey: "architect",
+        prompt: buildArchitectPrompt({
+          contract: run.context.contract,
+          previousRejection: run.context.previousRejection,
+          maxSlices: prof.maxSlices,
+          config: this.config,
+          template,
+        }),
+        outputSchema: ARCHITECT_PLAN_SCHEMA,
+      });
+      if (
+        Array.isArray(res.output?.slices) &&
+        res.output.slices.length > prof.maxSlices
+      ) {
+        res.output.slices = res.output.slices.slice(0, prof.maxSlices);
+      }
+      node.threads.push({
+        threadId: res.threadId,
+        link: res.link,
+        model: res.model,
+      });
+      node.output = res.output;
+      node.status = "passed";
+      node.finishedAt = new Date().toISOString();
+      run.context.architectPlan = res.output;
+      for (const slice of res.output.slices) {
+        const id = "slice-" + slice.id;
+        if (!run.backlog.some((b) => b.id === id))
+          this.updateBacklogItem(run.id, {
+            id,
+            title: slice.title,
+            notes: slice.hypothesis,
+            bucket: "active",
+            acceptanceCriteria: [slice.predictedUserEffect].filter(Boolean),
+          });
+      }
+      run.context.hardFail = null;
+      run.context.evaluatorCritique = null;
+      run.counters.loopRetries = 0;
+      run.counters.evaluatorRevisions = 0;
+      run.activeEdge = "architect->loops";
+      run.lastTransition = `Sliced into ${res.output.slices.length} worktree slice(s) → Implementation`;
+      run.currentNode = "loops";
+      this.recordCheckpoint(run, `After Architecture Plan #${node.attempts}`);
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "loops") {
+      const slices = run.context.architectPlan.slices;
+      const results = await Promise.all(
+        slices.map((slice) => {
+          const isTargetHardFail =
+            run.context.hardFail?.failedSliceId === slice.id;
+          return this.invokeModelNode(run, {
+            stepId: `loop-${slice.id}-a${node.attempts}`,
+            stepType: "generator",
+            title: `Worker · ${slice.title}`,
+            roleKey: "generator",
+            prompt: buildGeneratorPrompt({
+              contract: run.context.contract,
+              slice,
+              critique: run.context.evaluatorCritique,
+              hardFail: isTargetHardFail ? run.context.hardFail : null,
+              attempt: node.attempts,
+              config: this.config,
+              template,
+            }),
+            outputSchema: GENERATOR_SLICE_SCHEMA,
+            workspaceStrategy: {
+              type: "worktree",
+              branch: slice.branchName,
+              baseRef: this.config.orchestrator?.baseBranch || "main",
+              startFromOrigin: false,
+            },
+            extra: { slice, attempt: node.attempts },
+          });
+        }),
+      );
+
+      node.threads.push(
+        ...results.map((r) => ({
+          threadId: r.threadId,
+          link: r.link,
+          model: r.model,
+          sliceId: r.output.sliceId,
+        })),
+      );
+      node.output = results.map((r) => r.output);
+      node.status = "passed";
+      node.finishedAt = new Date().toISOString();
+      run.context.generatorResults = results;
+      run.activeEdge = "loops->det_gate";
+      run.lastTransition = `${results.length} candidate slice(s) committed → Automated Harness`;
+      run.currentNode = "det_gate";
+      this.recordCheckpoint(run, `After Worker Loop #${node.attempts}`);
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "det_gate") {
+      const gateRes = await runDeterministicGate({
+        run,
+        slices: run.context.architectPlan.slices,
+        generatorResults: run.context.generatorResults,
+        config: this.config,
+        template,
+        workspaceLock: this.workspaceLock,
+      });
+      run.counters.detGateRuns += 1;
+      node.output = gateRes;
+      node.finishedAt = new Date().toISOString();
+
+      if (!gateRes.passed) {
+        const budgets = resolveProfile(this.config, run.profile).budgets;
+        node.status = "failed";
+        run.context.hardFail = gateRes;
+        if (run.counters.loopRetries < budgets.maxLoopRetries) {
+          run.counters.loopRetries += 1;
+          run.nodes.loops.status = "revising";
+          run.activeEdge = "det_gate->loops";
+          run.lastTransition = `Harness hard fail → Retry Loop (${run.counters.loopRetries}/${budgets.maxLoopRetries})`;
+          run.currentNode = "loops";
+        } else {
+          const branches = run.context.architectPlan.slices.map(
+            (s) => s.branchName,
+          );
+          const rev = await recordBranchRevert({
+            run,
+            branches,
+            reason: gateRes.reason,
+          });
+          run.context.revertedBranches.push(rev);
+          if (run.counters.architectReplans >= budgets.maxArchitectReplans)
+            throw Error("Verification failed. Replan budget exhausted.");
+          run.context.previousRejection = {
+            source: "det_gate_budget_exhausted",
+            reason: gateRes.reason,
+          };
+          run.counters.architectReplans += 1;
+          run.nodes.loops.status = "reverted";
+          run.activeEdge = "evaluator->architect";
+          run.lastTransition = "Retry budget exhausted → Reverted & replanning";
+          run.currentNode = "architect";
+        }
+        this.saveRun(run);
+        return;
+      }
+
+      node.status = "passed";
+      run.context.hardFail = null;
+      run.context.gateManifest = gateRes.manifest;
+      run.activeEdge = "det_gate->evaluator";
+      run.lastTransition = "Automated Harness passed → Independent Reviewer";
+      run.currentNode = "evaluator";
+      this.recordCheckpoint(run, `After Harness #${run.counters.detGateRuns}`);
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "evaluator") {
+      const res = await this.invokeModelNode(run, {
+        stepId: `evaluator-${node.attempts}`,
+        stepType: "evaluator",
+        title: `Review Rubric · ${run.title.slice(0, 34)}`,
+        roleKey: "evaluator",
+        prompt: buildEvaluatorPrompt({
+          contract: run.context.contract,
+          gateManifest: run.context.gateManifest,
+          config: this.config,
+          template,
+        }),
+        outputSchema: EVALUATOR_VERDICT_SCHEMA,
+        extra: { gateManifest: run.context.gateManifest },
+      });
+
+      run.counters.evaluatorRuns += 1;
+      node.threads.push({
+        threadId: res.threadId,
+        link: res.link,
+        model: res.model,
+      });
+      node.output = res.output;
+      node.finishedAt = new Date().toISOString();
+      run.context.evaluatorVerdict = res.output;
+
+      const verdict = res.output.verdict;
+      if (verdict === "PASS") {
+        node.status = "passed";
+        run.activeEdge = "evaluator->delivery";
+        run.lastTransition = `Reviewer PASS (${res.output.winningSliceId}) → Delivery`;
+        run.currentNode = "delivery";
+        this.recordCheckpoint(run, "Reviewer PASS");
+        this.saveRun(run);
+        return;
+      }
+
+      if (res.output.needsHumanDecision) {
+        node.status = "revising";
+        run.context.humanDesignFeedback =
+          res.output.humanQuestion ||
+          "Undecided trade-off escalated for human choice.";
+        run.activeEdge = "gate_design->contract";
+        run.lastTransition = "Reviewer escalated trade-off → Sign-Off Gate";
+        run.currentNode = "gate_design";
+        this.saveRun(run);
+        return;
+      }
+
+      const budgets = resolveProfile(this.config, run.profile).budgets;
+      if (
+        verdict === "REVISE" &&
+        run.counters.evaluatorRevisions < budgets.maxEvaluatorRevisions
+      ) {
+        run.counters.evaluatorRevisions += 1;
+        node.status = "revising";
+        run.nodes.loops.status = "revising";
+        run.context.evaluatorCritique = {
+          findings: res.output.findings,
+          targetedFix: res.output.targetedFix,
+          fastestNextCheck: res.output.fastestNextCheck,
+        };
+        run.activeEdge = "evaluator->loops";
+        run.lastTransition = `Reviewer REVISE (${run.counters.evaluatorRevisions}/${budgets.maxEvaluatorRevisions}) → Worker`;
+        run.currentNode = "loops";
+        this.recordCheckpoint(
+          run,
+          `Reviewer REVISE #${run.counters.evaluatorRevisions}`,
+        );
+        this.saveRun(run);
+        return;
+      }
+
+      const branches = run.context.architectPlan.slices.map(
+        (s) => s.branchName,
+      );
+      const rev = await recordBranchRevert({
+        run,
+        branches,
+        reason:
+          verdict === "REJECT"
+            ? res.output.targetedFix
+            : "Revision budget exhausted.",
+      });
+      run.context.revertedBranches.push(rev);
+      run.context.previousRejection = res.output;
+      node.status = "failed";
+      run.nodes.loops.status = "reverted";
+
+      if (run.counters.architectReplans < budgets.maxArchitectReplans) {
+        run.counters.architectReplans += 1;
+        run.activeEdge = "evaluator->architect";
+        run.lastTransition = `REJECT / Revert → Fresh Replan (${run.counters.architectReplans}/${budgets.maxArchitectReplans})`;
+        run.currentNode = "architect";
+        this.recordCheckpoint(
+          run,
+          `Rejected & Reverted #${run.counters.architectReplans}`,
+        );
+      } else {
+        run.activeEdge = "gate_design->contract";
+        run.lastTransition =
+          "Replan budget exhausted → Escalated to Sign-Off Gate";
+        run.currentNode = "gate_design";
+      }
+      this.saveRun(run);
+      return;
+    }
+
+    if (nodeId === "delivery") {
+      const winnerId = run.context.evaluatorVerdict.winningSliceId;
+      const winnerSlice = run.context.generatorResults
+        .map((r) => r.output)
+        .find((o) => o.sliceId === winnerId);
+      if (!winnerSlice)
+        throw Error("Reviewer must identify a verified candidate");
+
+      const lockOwner = `${run.id}:delivery`;
+      await this.workspaceLock.acquire(lockOwner);
+      try {
+        const res = await this.invokeModelNode(run, {
+          stepId: `delivery-${node.attempts}`,
+          stepType: "delivery",
+          title: `Delivery · ${run.title.slice(0, 34)}`,
+          roleKey: "delivery",
+          prompt: buildDeliveryPrompt({
+            contract: run.context.contract,
+            winnerSlice,
+            evaluatorVerdict: run.context.evaluatorVerdict,
+            gateManifest: run.context.gateManifest,
+            config: this.config,
+            template,
+          }),
+          outputSchema: DELIVERY_RESULT_SCHEMA,
+          extra: { winnerSlice },
+        });
+        node.threads.push({
+          threadId: res.threadId,
+          link: res.link,
+          model: res.model,
+        });
+        node.output = res.output;
+        node.status = "passed";
+        node.finishedAt = new Date().toISOString();
+        run.context.deliveryResult = res.output;
+        run.activeEdge = "delivery->gate_review";
+        run.lastTransition = `Build delivered → ${template.humanReviewLabel || "Review"} Gate`;
+        run.currentNode = "gate_review";
+        this.recordCheckpoint(run, "After Delivery");
+        this.saveRun(run);
+      } finally {
+        this.workspaceLock.release(lockOwner);
+      }
+      return;
+    }
+
+    throw new Error(`Unhandled node: ${nodeId}`);
+  }
+}

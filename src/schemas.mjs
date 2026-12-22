@@ -1,0 +1,202 @@
+// Structured JSON Schemas passed to orchestrator agents so every graph
+// transition routes on validated data rather than fragile prose parsing.
+
+export const DESIGN_MEMO_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["topic", "summary", "proposedRules", "openQuestions", "risks"],
+  properties: {
+    topic: { type: "string" },
+    summary: { type: "string" },
+    proposedRules: { type: "array", items: { type: "string" } },
+    openQuestions: { type: "array", items: { type: "string" } },
+    risks: { type: "array", items: { type: "string" } },
+  },
+};
+
+export const MILESTONE_CONTRACT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "milestoneTitle",
+    "goal",
+    "invariants",
+    "outOfScope",
+    "preRegisteredChecks",
+    "undecidedDesignQuestions",
+  ],
+  properties: {
+    milestoneTitle: { type: "string" },
+    goal: { type: "string" },
+    invariants: { type: "array", items: { type: "string" } },
+    outOfScope: { type: "array", items: { type: "string" } },
+    preRegisteredChecks: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "expectedDirection", "matchedControl"],
+        properties: {
+          name: { type: "string" },
+          expectedDirection: { type: "string" },
+          matchedControl: { type: "string" },
+        },
+      },
+    },
+    undecidedDesignQuestions: { type: "array", items: { type: "string" } },
+  },
+};
+
+export const ARCHITECT_PLAN_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "assessment",
+    "keep",
+    "simplifyOrRetire",
+    "contradictions",
+    "slices",
+  ],
+  properties: {
+    assessment: { type: "string" },
+    keep: { type: "array", items: { type: "string" } },
+    simplifyOrRetire: { type: "array", items: { type: "string" } },
+    contradictions: { type: "array", items: { type: "string" } },
+    slices: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "id",
+          "title",
+          "hypothesis",
+          "predictedUserEffect",
+          "branchName",
+          "verifyArgs",
+        ],
+        properties: {
+          id: { type: "string" },
+          title: { type: "string" },
+          hypothesis: { type: "string" },
+          predictedUserEffect: { type: "string" },
+          branchName: { type: "string" },
+          verifyArgs: { type: "string" },
+        },
+      },
+    },
+  },
+};
+
+export const GENERATOR_SLICE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "sliceId",
+    "status",
+    "commitSha",
+    "branch",
+    "summary",
+    "metrics",
+    "caveats",
+  ],
+  properties: {
+    sliceId: { type: "string" },
+    status: { type: "string", enum: ["ready_for_gate", "blocked"] },
+    commitSha: { type: "string" },
+    branch: { type: "string" },
+    summary: { type: "string" },
+    metrics: {
+      type: "object",
+      additionalProperties: { type: ["number", "string", "boolean"] },
+    },
+    caveats: { type: "array", items: { type: "string" } },
+  },
+};
+
+export const EVALUATOR_VERDICT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "verdict",
+    "winningSliceId",
+    "rubricScores",
+    "findings",
+    "targetedFix",
+    "fastestNextCheck",
+    "needsHumanDecision",
+    "humanQuestion",
+  ],
+  properties: {
+    verdict: { type: "string", enum: ["PASS", "REVISE", "REJECT"] },
+    winningSliceId: { type: "string" },
+    rubricScores: {
+      type: "object",
+      additionalProperties: { type: "integer", minimum: 1, maximum: 5 },
+    },
+    findings: { type: "array", items: { type: "string" } },
+    targetedFix: { type: "string" },
+    fastestNextCheck: { type: "string" },
+    needsHumanDecision: { type: "boolean" },
+    humanQuestion: { type: "string" },
+  },
+};
+
+export const DELIVERY_RESULT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "mergedCommit",
+    "artifactPath",
+    "smokeCheckPassed",
+    "notesUpdated",
+    "reviewInstructions",
+  ],
+  properties: {
+    mergedCommit: { type: "string" },
+    artifactPath: { type: "string" },
+    smokeCheckPassed: { type: "boolean" },
+    notesUpdated: { type: "boolean" },
+    reviewInstructions: { type: "string" },
+  },
+};
+
+export const TEAM_HEALTH_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "health",
+    "trajectory",
+    "headline",
+    "summary",
+    "risks",
+    "recommendedAction",
+    "notifyDirector",
+  ],
+  properties: {
+    health: { type: "string", enum: ["green", "amber", "red"] },
+    trajectory: {
+      type: "string",
+      enum: ["converging", "oscillating", "drifting", "stalled"],
+    },
+    headline: { type: "string" },
+    summary: { type: "string" },
+    risks: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["severity", "title", "detail"],
+        properties: {
+          severity: { type: "string", enum: ["high", "medium", "low"] },
+          title: { type: "string" },
+          detail: { type: "string" },
+        },
+      },
+    },
+    recommendedAction: { type: "string" },
+    notifyDirector: { type: "boolean" },
+  },
+};
