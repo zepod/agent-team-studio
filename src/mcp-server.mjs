@@ -106,6 +106,15 @@ const TOOLS = [
         title: { type: "string" },
         rule: { type: "string" },
         check: { type: "string" },
+        falsifier: {
+          type: "string",
+          description:
+            "Concrete degenerate, frozen, or gamed outcome that disproves this criterion.",
+        },
+        phase: {
+          type: "string",
+          enum: ["core", "interface", "delivery"],
+        },
         tier: { type: "string", enum: ["goal", "milestone"] },
         status: { type: "string", enum: ["proven", "testing", "open", "risk"] },
         backlogTitle: { type: "string" },
@@ -184,6 +193,12 @@ const TOOLS = [
           type: "string",
           enum: ["active", "next", "deferred", "done"],
         },
+        phase: {
+          type: "string",
+          enum: ["core", "interface", "delivery"],
+          description:
+            "Use 'core' for foundational simulation/system tasks, 'interface' for UI/ergonomics, 'delivery' for packaging/playtest polish.",
+        },
         owner: { type: "string" },
         sourceLink: { type: "string" },
         notes: { type: "string" },
@@ -241,6 +256,15 @@ const TOOLS = [
         title: { type: "string" },
         rule: { type: "string" },
         check: { type: "string" },
+        falsifier: {
+          type: "string",
+          description:
+            "Concrete degenerate, frozen, or gamed outcome that disproves this criterion.",
+        },
+        phase: {
+          type: "string",
+          enum: ["core", "interface", "delivery"],
+        },
         tier: { type: "string", enum: ["goal", "milestone"] },
         status: {
           type: "string",
@@ -290,6 +314,15 @@ const TOOLS = [
               title: { type: "string" },
               rule: { type: "string" },
               check: { type: "string" },
+              falsifier: {
+                type: "string",
+                description:
+                  "Concrete degenerate, frozen, or gamed failure mode that disproves this criterion.",
+              },
+              phase: {
+                type: "string",
+                enum: ["core", "interface", "delivery"],
+              },
               status: {
                 type: "string",
                 enum: ["proven", "testing", "open", "risk"],
@@ -603,18 +636,22 @@ export async function handleToolCall(name, args = {}) {
               .map((t) => ({
                 id: t.id,
                 title: t.title,
+                phase: t.phase || null,
                 status: t.status,
                 rule: t.rule,
                 check: t.check,
+                falsifier: t.falsifier || "",
               })),
             milestoneCriteria: (detail.traceability || [])
               .filter((t) => t.tier !== "goal")
               .map((t) => ({
                 id: t.id,
                 title: t.title,
+                phase: t.phase || null,
                 status: t.status,
                 rule: t.rule,
                 check: t.check,
+                falsifier: t.falsifier || "",
               })),
             criteriaSync,
             teamDefinition: detail.teamDefinition || null,

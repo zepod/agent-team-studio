@@ -42,11 +42,27 @@ export const MILESTONE_CONTRACT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["name", "expectedDirection", "matchedControl"],
+        required: [
+          "name",
+          "expectedDirection",
+          "matchedControl",
+          "trajectoryCheck",
+          "falsifier",
+        ],
         properties: {
           name: { type: "string" },
           expectedDirection: { type: "string" },
           matchedControl: { type: "string" },
+          trajectoryCheck: {
+            type: "string",
+            description:
+              "Lifecycle or time-series behavior verified across stages, not just a single end-state snapshot.",
+          },
+          falsifier: {
+            type: "string",
+            description:
+              "Concrete degenerate, frozen, or gamed outcome that disproves this check even if a loose summary number looks green.",
+          },
         },
       },
     },
@@ -130,6 +146,8 @@ export const EVALUATOR_VERDICT_SCHEMA = {
     "verdict",
     "winningSliceId",
     "rubricScores",
+    "proxyGamingDetected",
+    "rubricAuditNote",
     "findings",
     "targetedFix",
     "fastestNextCheck",
@@ -142,6 +160,16 @@ export const EVALUATOR_VERDICT_SCHEMA = {
     rubricScores: {
       type: "object",
       additionalProperties: { type: "integer", minimum: 1, maximum: 5 },
+    },
+    proxyGamingDetected: {
+      type: "boolean",
+      description:
+        "True if passing numeric checks mask a frozen, stunted, or degenerate system or if the worker weakened/self-authored pass bars.",
+    },
+    rubricAuditNote: {
+      type: "string",
+      description:
+        "Explicit check of whether the proxy metrics still faithfully reflect the overarching goal and lifecycle trajectories.",
     },
     findings: { type: "array", items: { type: "string" } },
     targetedFix: { type: "string" },

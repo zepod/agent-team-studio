@@ -14,6 +14,7 @@ function formatBoardSnapshot(run) {
     .map((b) => ({
       id: b.id,
       bucket: b.bucket,
+      phase: b.phase || null,
       title: b.title,
       owner: b.owner,
       criteria: (b.acceptanceCriteria || []).map((c) => ({
@@ -25,10 +26,12 @@ function formatBoardSnapshot(run) {
     }));
   const allCriteria = (run.traceability || []).map((t) => ({
     tier: t.tier === "goal" ? "goal" : "milestone",
+    phase: t.phase || null,
     title: t.title,
     status: t.status,
     rule: t.rule || "",
     check: t.check || "",
+    falsifier: t.falsifier || "",
   }));
   const goalCriteria = allCriteria.filter((t) => t.tier === "goal");
   const milestoneChecks = allCriteria.filter((t) => t.tier !== "goal");
@@ -94,6 +97,9 @@ function formatBoardSnapshot(run) {
     `- The top-level Director always posts short, plain-language reports in its main thread (the primary conversation with the user) and mirrors them via \`studio_report\` so Studio's rightbar stays in sync.`,
     `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
     `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
+    `- **Separate rubric authorship from implementation:** Implementation workers NEVER author, redefine, or weaken pass/fail thresholds or evaluation protocols. Rubrics belong to the Human Lead / Consolidator at Contract sign-off.`,
+    `- **Audit intent & trajectories, not just proxy compliance:** Check full lifecycle/time-series behavior and explicit falsifiers; never let loose static snapshots certify a frozen, stunted, or degenerate system.`,
+    `- **Enforce phase discipline:** Prove \`phase: "core"\` simulation/system goal criteria before scheduling \`phase: "interface"\` (UI, ergonomics, or playtest polish) tasks.`,
     `- Mark a success criterion \`status: "risk"\` ONLY when there is high confidence that without the user's intervention the team may not solve it or may solve it poorly given context—and always supply \`riskReason\` explaining the exact decision or tradeoff needed (use \`testing\` for normal in-progress work).`,
   ].join("\n");
 }
@@ -142,7 +148,8 @@ export function buildContractPrompt({
     `INSTRUCTIONS:`,
     `- Synthesize one authoritative, concise Milestone Contract BEFORE implementation starts.`,
     `- Put broad, enduring, outcome-oriented high-level success criteria in \`goalCriteria\` (what the system/experience must achieve, NOT code-level task checks).`,
-    `- Put concrete milestone verification probes (expected direction + matched control) in \`preRegisteredChecks\`.`,
+    `- Put concrete milestone verification probes (expected direction, matched control, full lifecycle \`trajectoryCheck\`, and explicit \`falsifier\` describing what frozen/degenerate failure looks like) in \`preRegisteredChecks\`.`,
+    `- Never allow static end-state snapshots to substitute for dynamic lifecycle/genesis/turnover checks, and separate core system validation from UI/gameplay polish.`,
     `- List any undecided trade-offs requiring human approval at the Sign-Off Gate.`,
     `- Return ONLY JSON matching the required outputSchema.`,
   ].join("\n");
@@ -211,6 +218,7 @@ export function buildGeneratorPrompt({
     `- Verify locally using: ${verifyCmd}`,
     `- Compare matched controls on identical baselines and commit your candidate change on this branch.`,
     `- Update relevant task criteria with observed evidence and surface any newly discovered risks on the Studio board.`,
+    `- NEVER author, redefine, or weaken pass/fail thresholds or evaluation protocols. Implement strictly against the locked Contract rubric; if a check appears flawed, raise a risk for the Consolidator/Human Lead instead of changing the rubric.`,
     `- Do NOT self-certify final acceptance; the Automated Harness and Reviewer evaluate it.`,
     `- Return ONLY compact JSON matching the required outputSchema.`,
   ].join("\n");
@@ -244,10 +252,12 @@ export function buildEvaluatorPrompt({
       : ["- quality: overall clarity, correctness, and simplicity."]),
     ``,
     `DECISION RULES:`,
+    `- **Intent & Anti-Gaming Audit (mandatory):** Do NOT just verify compliance with numeric thresholds—challenge the proxy metrics themselves. Ask whether a frozen, stunted, or degenerate system could pass these numbers. Demand full lifecycle/trajectory evidence (genesis → development → turnover), not just a static end-state snapshot.`,
+    `- **Rubric & Phase Integrity:** Return REJECT if the worker self-authored or weakened pass bars, or built UI/polish while core system dynamics remain unproven. Set \`proxyGamingDetected: true\` and explain in \`rubricAuditNote\`.`,
     `- Verify claims against the active tasks, acceptance criteria, and open risks on the Studio board.`,
-    `- Return PASS only if every invariant holds, matched controls support the expected direction, and no critical regression exists.`,
+    `- Return PASS only if every invariant holds, matched controls and lifecycle trajectories support the overarching goal, \`proxyGamingDetected\` is false, and no critical regression exists.`,
     `- Return REVISE with one targeted fix and the fastest useful next check if the approach is sound but needs adjustment.`,
-    `- Return REJECT if the approach relies on hacks/overfitting or contradicts the architecture (triggers branch revert & replan).`,
+    `- Return REJECT if the approach relies on hacks/overfitting/proxy-gaming or contradicts the architecture (triggers branch revert & replan).`,
     `- Set needsHumanDecision=true only for an undecided creative/product trade-off requiring human judgment.`,
     `- Return ONLY JSON matching the required outputSchema.`,
   ].join("\n");
@@ -344,13 +354,15 @@ export function buildHealthAuditorPrompt({ run, reason, config, template }) {
     ``,
     `EVALUATE:`,
     `1. Are Reviewer steers and Worker changes genuinely converging toward the overarching goal, or oscillating / overfitting isolated checks?`,
-    `2. Are token/time budgets being spent effectively, or is the team stuck in micro-loops?`,
-    `3. What are the top concrete risks the human lead needs to know right now?`,
+    `2. **Goodhart / Proxy-Metric Audit:** Are numeric checks going green while raw system trajectories or visuals contradict the overarching goal (e.g., a frozen/stunted baseline passing loose static snapshot bars)? Did the worker author or weaken its own pass bars?`,
+    `3. **Phase-Gate Discipline:** Is the team spending effort on UI/ergonomics/playtest polish while foundational core-system criteria remain unproven?`,
+    `4. Are token/time budgets being spent effectively, or is the team stuck in micro-loops?`,
+    `5. What are the top concrete risks the human lead needs to know right now?`,
     ``,
     `HEALTH RATING:`,
-    `- "green": Converging cleanly; risks minor or already mitigated.`,
-    `- "amber": Progressing but showing drift, parity gaps, rising steer churn, or an open risk to watch.`,
-    `- "red": Stalled, oscillating, overfitting, or off-goal — human intervention recommended.`,
+    `- "green": Converging cleanly on real trajectories and intent; risks minor or already mitigated.`,
+    `- "amber": Progressing but showing drift, parity gaps, rising steer churn, weak proxy metrics, or an open risk to watch.`,
+    `- "red": Stalled, oscillating, proxy-gaming (Goodhart's Law), phase-leaking into polish on a broken core, or off-goal — human intervention recommended.`,
     ``,
     `Set notifyDirector=true whenever health is "amber" or "red" or a high-severity risk exists.`,
     `Return ONLY compact JSON matching the required outputSchema.`,

@@ -612,12 +612,20 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
               "Candidate change produces clear, expected directional shift with zero regressions.",
             matchedControl:
               "Identical baseline state without candidate intervention.",
+            trajectoryCheck:
+              "Track progression from initial state through intermediate checkpoints to steady state.",
+            falsifier:
+              "End-state snapshot passes while system remains frozen or unchanged across the lifecycle.",
           },
           {
             name: "Held-out & stress-case check",
             expectedDirection:
               "Behavior remains non-degenerate under variation in input.",
             matchedControl: "Unmodified main branch baseline.",
+            trajectoryCheck:
+              "Verify dynamic recovery and turnover across held-out seeds without stalling.",
+            falsifier:
+              "Zero turnover or stunted equilibrium masked by loose aggregate counts.",
           },
         ],
         undecidedDesignQuestions: [],
@@ -710,6 +718,9 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
           verdict: "REJECT",
           winningSliceId: "",
           rubricScores: makeScores(2),
+          proxyGamingDetected: true,
+          rubricAuditNote:
+            "Candidate passed narrow proxy counts via an asymmetric hack that breaks lifecycle intent.",
           findings: [
             "Simulated REJECT: candidate relied on an asymmetric hack instead of a shared rule.",
           ],
@@ -730,6 +741,9 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
           verdict: "REVISE",
           winningSliceId: winner,
           rubricScores: makeScores(3),
+          proxyGamingDetected: false,
+          rubricAuditNote:
+            "Proxy metrics align with intent, but held-out trajectory lags expected pace.",
           findings: [
             "Core change is promising, but edge-case response is slightly slower than expected on held-out check.",
           ],
@@ -748,6 +762,9 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
         verdict: "PASS",
         winningSliceId: winner,
         rubricScores: makeScores(5),
+        proxyGamingDetected: false,
+        rubricAuditNote:
+          "Lifecycle trajectories and falsifiers verified against overarching goal with no proxy gaming.",
         findings: [
           "All invariants hold across primary and held-out baselines.",
           "Matched controls confirm expected directional improvement with zero regressions.",

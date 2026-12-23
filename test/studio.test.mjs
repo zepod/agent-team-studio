@@ -675,3 +675,97 @@ test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer a
 
   await new Promise((resolve) => server.close(resolve));
 });
+
+test("orchestration guards enforce rubric separation, deduplication, falsifiers, and phase gating", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-orchestration-guards",
+    title: "Orchestration guardrails",
+    goal: "Prove autonomous genesis and canopy turnover before UI polish",
+    status: "running",
+    paused: false,
+    boundScheduleIds: ["sched-coach-5m"],
+    teamMembers: [
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", scheduleIds: ["sched-coach-5m"], status: "active" },
+      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+    ],
+    traceability: [
+      {
+        id: "g1",
+        tier: "goal",
+        phase: "core",
+        title: "Reliable genesis across seeds",
+        rule: "Forest colonizes and thickens over time",
+        check: "",
+        falsifier: "",
+        status: "testing",
+      },
+      {
+        id: "g1-dup",
+        tier: "goal",
+        phase: "core",
+        title: "Reliable genesis across seeds",
+        rule: "Duplicate row",
+        check: "",
+        status: "testing",
+      },
+    ],
+    backlog: [
+      {
+        id: "t-ui",
+        title: "Polish sapling move rings",
+        bucket: "active",
+        phase: "interface",
+        acceptanceCriteria: ["Ring renders cleanly"],
+      },
+    ],
+  });
+
+  // 1. validateTeamAlignment catches duplicates, missing falsifier/check, and premature interface work
+  const align1 = e.validateTeamAlignment(r);
+  assert.ok(align1.issues.some((i) => i.code === "duplicate_criteria"));
+  assert.ok(align1.issues.some((i) => i.code === "goal_criteria_missing_falsifier"));
+  assert.ok(align1.issues.some((i) => i.code === "premature_interface_work"));
+
+  // 2. Worker cannot author or modify Studio criteria when separateRubricAuthorship is enabled
+  await assert.rejects(
+    () =>
+      e.updateCriteria(r.id, {
+        criteria: [{ tier: "goal", title: "Easy proxy", check: "1 tree alive", status: "proven" }],
+        updatedBy: "worker",
+      }),
+    /Rubric authorship separation/i,
+  );
+
+  // 3. linkDesignThread with a different threadId merges by (tier, title) instead of duplicating
+  e.linkDesignThread(r.id, {
+    threadId: "think-genesis-1",
+    tier: "goal",
+    phase: "core",
+    title: "Reliable genesis across seeds",
+    rule: "Sparse founders colonize and turn over canopy across 200 years",
+    check: "Track Year 1->20->80->200->260 trajectory across 10 seeds",
+    falsifier: "Year-1 mass dump or zero canopy turnover (newgaps=0)",
+    status: "testing",
+    updatedBy: "director",
+    acknowledgeByDirector: true,
+  });
+  assert.equal(r.traceability.length, 1);
+  assert.equal(
+    r.traceability[0].falsifier,
+    "Year-1 mass dump or zero canopy turnover (newgaps=0)",
+  );
+
+  // 4. Moving the active task to core phase clears premature_interface_work, duplicates, and missing falsifier
+  e.updateBacklogItem(r.id, {
+    id: "t-ui",
+    title: "Fix genesis colonization and canopy turnover",
+    bucket: "active",
+    phase: "core",
+    acceptanceCriteria: ["newgaps > 0 and multi-age canopy"],
+  });
+  const align2 = e.validateTeamAlignment(r);
+  assert.ok(!align2.issues.some((i) => i.code === "duplicate_criteria"));
+  assert.ok(!align2.issues.some((i) => i.code === "goal_criteria_missing_falsifier"));
+  assert.ok(!align2.issues.some((i) => i.code === "premature_interface_work"));
+});

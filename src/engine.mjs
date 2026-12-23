@@ -581,8 +581,62 @@ export class StudioEngine extends EventEmitter {
       requireGoalCriteria: raw.requireGoalCriteria !== false,
       requireCriteriaSync: raw.requireCriteriaSync !== false,
       requireMemberThreads: raw.requireMemberThreads !== false,
+      separateRubricAuthorship: raw.separateRubricAuthorship !== false,
+      enforcePhaseGate: raw.enforcePhaseGate !== false,
       requiredRoles,
     };
+  }
+
+  dedupeCriteria(run) {
+    if (!Array.isArray(run.traceability)) {
+      run.traceability = [];
+      return 0;
+    }
+    const seen = new Map();
+    const deduped = [];
+    let removed = 0;
+    for (const item of run.traceability) {
+      if (!item || typeof item !== "object") continue;
+      const tier = item.tier === "goal" ? "goal" : "milestone";
+      const title = String(item.title || "").trim();
+      if (!title) continue;
+      const key = `${tier}::${title.toLowerCase()}`;
+      if (!seen.has(key)) {
+        const clean = { ...item, tier, title };
+        seen.set(key, deduped.length);
+        deduped.push(clean);
+      } else {
+        removed += 1;
+        const idx = seen.get(key);
+        const prev = deduped[idx];
+        deduped[idx] = {
+          ...prev,
+          rule: item.rule || prev.rule || "",
+          check: item.check || prev.check || "",
+          falsifier: item.falsifier || prev.falsifier || "",
+          phase: item.phase || prev.phase || undefined,
+          threadId: item.threadId || prev.threadId || null,
+          link: item.link || prev.link || null,
+          status: item.status || prev.status,
+          ...(item.riskReason !== undefined
+            ? { riskReason: item.riskReason }
+            : {}),
+          ...(Array.isArray(item.linkedRiskIds)
+            ? {
+                linkedRiskIds: [
+                  ...new Set([
+                    ...(prev.linkedRiskIds || []),
+                    ...item.linkedRiskIds.filter(Boolean),
+                  ]),
+                ],
+              }
+            : {}),
+          updatedAt: item.updatedAt || prev.updatedAt,
+        };
+      }
+    }
+    run.traceability = deduped;
+    return removed;
   }
 
   computeDocHash(relPath) {
@@ -859,6 +913,64 @@ export class StudioEngine extends EventEmitter {
       });
     }
 
+    const trace = run.traceability || [];
+    const seenKeys = new Set();
+    const dupTitles = [];
+    for (const item of trace) {
+      if (!item?.title) continue;
+      const key = `${item.tier === "goal" ? "goal" : "milestone"}::${String(item.title).trim().toLowerCase()}`;
+      if (seenKeys.has(key)) dupTitles.push(item.title);
+      else seenKeys.add(key);
+    }
+    if (dupTitles.length) {
+      issues.push({
+        code: "duplicate_criteria",
+        severity: "medium",
+        message: `Duplicate criteria detected on the board: ${[...new Set(dupTitles)].join(", ")}. Reconcile to keep one canonical row per criterion.`,
+        duplicates: [...new Set(dupTitles)],
+      });
+    }
+
+    if (isRunning && definition.requireGoalCriteria) {
+      const uncheckableGoals = trace.filter(
+        (t) =>
+          t.tier === "goal" &&
+          !String(t.check || "").trim() &&
+          !String(t.falsifier || "").trim(),
+      );
+      if (uncheckableGoals.length) {
+        issues.push({
+          code: "goal_criteria_missing_falsifier",
+          severity: "medium",
+          message: `${uncheckableGoals.length} goal criterion(a) lack a concrete verification check or falsifier: ${uncheckableGoals.map((t) => t.title).join(", ")}. Specify what failure looks like so loose snapshots cannot pass a broken system.`,
+          criteriaIds: uncheckableGoals.map((t) => t.id),
+        });
+      }
+    }
+
+    if (isRunning && definition.enforcePhaseGate) {
+      const unprovenCoreGoals = trace.filter(
+        (t) =>
+          t.tier === "goal" &&
+          t.phase === "core" &&
+          t.status !== "proven",
+      );
+      const activeInterfaceTasks = (run.backlog || []).filter(
+        (b) =>
+          b.bucket === "active" &&
+          (b.phase === "interface" || b.phase === "delivery"),
+      );
+      if (unprovenCoreGoals.length && activeInterfaceTasks.length) {
+        issues.push({
+          code: "premature_interface_work",
+          severity: "high",
+          message: `Phase-gate violation: ${activeInterfaceTasks.length} active interface/delivery task(s) (${activeInterfaceTasks.map((t) => t.title).join(", ")}) while ${unprovenCoreGoals.length} core goal criterion(a) remain unproven (${unprovenCoreGoals.map((g) => g.title).join(", ")}). Prove core system dynamics before UI/playtest polish.`,
+          taskIds: activeInterfaceTasks.map((t) => t.id),
+          criteriaIds: unprovenCoreGoals.map((g) => g.id),
+        });
+      }
+    }
+
     return {
       aligned: issues.length === 0,
       issueCount: issues.length,
@@ -895,6 +1007,7 @@ export class StudioEngine extends EventEmitter {
     } else {
       this.syncTeamMembers(run);
     }
+    this.dedupeCriteria(run);
 
     let reactivated = [];
     let prunedSchedules = [];
@@ -1155,6 +1268,8 @@ export class StudioEngine extends EventEmitter {
       title,
       rule,
       check,
+      falsifier = undefined,
+      phase = undefined,
       status = "testing",
       tier = "milestone",
       riskReason = undefined,
@@ -1167,15 +1282,22 @@ export class StudioEngine extends EventEmitter {
     if (!run) throw new Error(`Run not found: ${runId}`);
     const cs = this.ensureCriteriaSyncState(run);
     const validTier = tier === "goal" ? "goal" : "milestone";
+    const validPhase = ["core", "interface", "delivery"].includes(phase)
+      ? phase
+      : undefined;
     const now = new Date().toISOString();
     const entry = {
       id: `tr-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 4)}`,
       tier: validTier,
       threadId: threadId || null,
       link: link || null,
-      title: title || "Design thread",
+      title: String(title || "Design thread").trim(),
       rule: rule || "",
       check: check || "",
+      ...(falsifier !== undefined
+        ? { falsifier: String(falsifier || "").trim() }
+        : {}),
+      ...(validPhase ? { phase: validPhase } : {}),
       status: ["proven", "testing", "open", "risk"].includes(status)
         ? status
         : "testing",
@@ -1187,15 +1309,12 @@ export class StudioEngine extends EventEmitter {
         : {}),
       updatedAt: now,
     };
-    const existingIdx = threadId
-      ? run.traceability.findIndex(
-          (t) =>
-            t.threadId === threadId &&
-            t.title.toLowerCase() === entry.title.toLowerCase(),
-        )
-      : run.traceability.findIndex(
-          (t) => t.title.toLowerCase() === entry.title.toLowerCase(),
-        );
+    const existingIdx = run.traceability.findIndex(
+      (t) =>
+        (t.tier === "goal" ? "goal" : "milestone") === validTier &&
+        String(t.title || "").trim().toLowerCase() ===
+          entry.title.toLowerCase(),
+    );
     if (existingIdx >= 0)
       run.traceability[existingIdx] = {
         ...run.traceability[existingIdx],
@@ -1203,6 +1322,7 @@ export class StudioEngine extends EventEmitter {
         id: run.traceability[existingIdx].id,
       };
     else run.traceability.push(entry);
+    this.dedupeCriteria(run);
 
     if (
       threadId &&
@@ -1249,6 +1369,16 @@ export class StudioEngine extends EventEmitter {
   ) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
+    const definition = this.normalizeTeamDefinition(run.teamDefinition);
+    if (
+      definition.separateRubricAuthorship &&
+      String(updatedBy || "").trim().toLowerCase() === "worker" &&
+      (Array.isArray(criteria) || (typeof goal === "string" && goal.trim()))
+    ) {
+      throw new Error(
+        "Rubric authorship separation: implementation workers cannot author or modify Studio goal/milestone criteria. Raise a risk for the Consolidator or Human Lead instead.",
+      );
+    }
     const cs = this.ensureCriteriaSyncState(run);
     const now = new Date().toISOString();
 
@@ -1270,6 +1400,9 @@ export class StudioEngine extends EventEmitter {
         const title = String(raw.title || "").trim();
         if (!title) continue;
         const tier = raw.tier === "goal" ? "goal" : "milestone";
+        const validPhase = ["core", "interface", "delivery"].includes(raw.phase)
+          ? raw.phase
+          : undefined;
         const status = ["proven", "testing", "open", "risk"].includes(
           raw.status,
         )
@@ -1285,6 +1418,10 @@ export class StudioEngine extends EventEmitter {
           title,
           rule: String(raw.rule || "").trim(),
           check: String(raw.check || "").trim(),
+          ...(raw.falsifier !== undefined
+            ? { falsifier: String(raw.falsifier || "").trim() }
+            : {}),
+          ...(validPhase ? { phase: validPhase } : {}),
           status,
           ...(raw.riskReason !== undefined
             ? { riskReason: String(raw.riskReason || "").trim() }
@@ -1294,13 +1431,15 @@ export class StudioEngine extends EventEmitter {
             : {}),
           updatedAt: now,
         };
-        const idx = raw.id
+        const idxById = raw.id
           ? run.traceability.findIndex((t) => t.id === raw.id)
-          : run.traceability.findIndex(
-              (t) =>
-                t.tier === tier &&
-                t.title.trim().toLowerCase() === title.toLowerCase(),
-            );
+          : -1;
+        const idxByTitle = run.traceability.findIndex(
+          (t) =>
+            (t.tier === "goal" ? "goal" : "milestone") === tier &&
+            String(t.title || "").trim().toLowerCase() === title.toLowerCase(),
+        );
+        const idx = idxById >= 0 ? idxById : idxByTitle;
         if (idx >= 0) {
           run.traceability[idx] = {
             ...run.traceability[idx],
@@ -1311,6 +1450,7 @@ export class StudioEngine extends EventEmitter {
           run.traceability.push(entry);
         }
       }
+      this.dedupeCriteria(run);
     }
 
     if (Array.isArray(sourceDocs)) {
@@ -1785,6 +1925,7 @@ export class StudioEngine extends EventEmitter {
       title,
       bucket = "next",
       owner = "Worker",
+      phase = undefined,
       sourceLink = null,
       notes = "",
       acceptanceCriteria = undefined,
@@ -1796,6 +1937,9 @@ export class StudioEngine extends EventEmitter {
     const validBucket = ["active", "next", "deferred", "done"].includes(bucket)
       ? bucket
       : "next";
+    const validPhase = ["core", "interface", "delivery"].includes(phase)
+      ? phase
+      : undefined;
 
     const existingIdx = id
       ? run.backlog.findIndex((b) => b.id === id)
@@ -1810,6 +1954,7 @@ export class StudioEngine extends EventEmitter {
         ...(title ? { title } : {}),
         bucket: validBucket,
         owner: owner || prev.owner,
+        ...(validPhase ? { phase: validPhase } : {}),
         sourceLink: sourceLink ?? prev.sourceLink,
         notes: notes || prev.notes,
         acceptanceCriteria:
@@ -1827,6 +1972,7 @@ export class StudioEngine extends EventEmitter {
         title: title || "Untitled task",
         bucket: validBucket,
         owner,
+        ...(validPhase ? { phase: validPhase } : {}),
         sourceLink,
         notes,
         acceptanceCriteria: this.normalizeAcceptanceCriteria(

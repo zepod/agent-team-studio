@@ -8,12 +8,18 @@
   "lockLabel": "Compute / Experiment Lock",
   "harnessSummary": "Seed Suite · Reproducibility",
   "invariants": [
-    "Pre-register hypotheses, primary seeds, and held-out validation seeds before running sweeps.",
+    "Pre-register hypotheses, lifecycle trajectories, explicit falsifiers, primary seeds, and held-out validation seeds before running sweeps.",
+    "Separate rubric authorship from experiment execution: runners never author or weaken evaluation thresholds.",
     "Always compare against matched controls on identical initial conditions.",
     "Report negative results and weak-case failures honestly alongside wins.",
     "Never tune parameters directly on held-out evaluation seeds."
   ],
   "rubric": [
+    {
+      "key": "intentFidelity",
+      "label": "Intent Fidelity & Anti-Gaming",
+      "detail": "Metrics faithfully test the research hypothesis across full trajectories and falsifiers without passing degenerate or frozen states."
+    },
     {
       "key": "validity",
       "label": "Experimental Validity",
@@ -144,6 +150,7 @@
       ],
       "neverTouches": [
         "Lab ledger",
+        "Authoring or weakening evaluation rubrics / pass thresholds",
         "Self-certifying publication readiness"
       ],
       "criteria": [

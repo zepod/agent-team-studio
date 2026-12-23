@@ -9,11 +9,18 @@
   "harnessSummary": "Headless Simulation · Captures",
   "invariants": [
     "Every mechanic must produce player-observable cause and effect rather than hidden constants.",
-    "Evaluate changes with matched controls on identical starting states before tuning parameters.",
-    "Never self-certify visual or gameplay feel — pause at the Playtest Gate for human sign-off.",
+    "Evaluate changes with matched controls and full lifecycle trajectories (not just static end-state snapshots) before tuning parameters.",
+    "Separate rubric authorship from implementation: workers never author, redefine, or weaken pass/fail thresholds.",
+    "Prove autonomous core simulation/mechanics with trajectory evidence before building UI, ergonomics, or playtest polish.",
+    "Never self-certify visual or gameplay feel — pause at the Playtest Gate only when core criteria are genuinely proven.",
     "Run automated builds and visual captures in the background without stealing desktop focus."
   ],
   "rubric": [
+    {
+      "key": "intentFidelity",
+      "label": "Intent Fidelity & Anti-Gaming",
+      "detail": "Proxy checks genuinely prove the overarching goal over full lifecycle trajectories and falsifiers, never passing frozen or degenerate states."
+    },
     {
       "key": "playerReadability",
       "label": "Player Readability",
@@ -85,8 +92,8 @@
       ],
       "criteria": [
         {
-          "title": "Goal convergence",
-          "detail": "Verifies effort moves toward playable feel rather than polishing isolated bench metrics.",
+          "title": "Goal convergence & anti-gaming",
+          "detail": "Verifies proxy checks match real lifecycle trajectories and flags Goodharting (green metrics masking a frozen/stunted system) or premature UI polish.",
           "tag": "Trajectory"
         },
         {
@@ -156,6 +163,11 @@
       ],
       "criteria": [
         {
+          "title": "Intent & anti-gaming audit",
+          "detail": "Challenges proxy metrics against the overarching goal and lifecycle trajectories instead of rubber-stamping loose snapshot thresholds.",
+          "tag": "Intent"
+        },
+        {
           "title": "System coherence",
           "detail": "Keeps new mechanics aligned with existing invariants and world feel.",
           "tag": "Rubric 1–5"
@@ -186,6 +198,7 @@
       ],
       "neverTouches": [
         "Design ledger owned by Consolidator",
+        "Authoring or weakening evaluation rubrics / pass thresholds",
         "Self-certifying playtest sign-off",
         "Stealing foreground focus"
       ],
