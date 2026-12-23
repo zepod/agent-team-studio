@@ -332,6 +332,7 @@ progress {
   border: 1px solid var(--line);
   border-radius: 13px;
   padding: 24px;
+  margin-bottom: 26px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 40px 13%;

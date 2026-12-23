@@ -288,9 +288,11 @@ function render() {
       ? `<p class="failed">${esc(r.nodes[r.currentNode]?.error || "Execution failed")}</p>`
       : "") +
     heading(
-      "Roadmap",
-      `<div class="row">${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
+      "Team",
+      `<div class="row">${stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
     ) +
+    renderTeamMap() +
+    heading("Roadmap") +
     `<div class="board">${Object.entries(lanes)
       .map(([k, label], i) => {
         const cards = r.backlog.filter((b) => b.bucket === k);
@@ -308,9 +310,7 @@ function render() {
    })
    .join("")}</section>`;
       })
-      .join("")}</div>` +
-    heading("Team", stamp(r.paused ? "paused" : r.status)) +
-    renderTeamMap();
+      .join("")}</div>`;
   const panel = $("#inspector"),
     scroll = panel.scrollTop,
     query = $("#q")?.value;
