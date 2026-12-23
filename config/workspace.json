@@ -63,10 +63,6 @@
           "thought_level": "medium"
         },
         "costTier": "Low"
-      },
-      "summarizer": {
-        "provider": "ollama",
-        "model": "qwen2.5:1.5b"
       }
     }
   },

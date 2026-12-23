@@ -191,7 +191,6 @@ export function createServer({
           config: {
             profiles: config.profiles,
             defaultProfile: config.defaultProfile,
-            summaryModel: config.orchestrator.models.summarizer.model,
           },
           templates,
           defaultTemplate: defTpl.id,
@@ -435,11 +434,15 @@ export function createServer({
             engine.reportActivity(runId, await readBody(req)),
           );
         }
-        if (req.method === "POST" && sub === "summarize") {
-          const body = await readBody(req);
-          const out = await engine.refreshTeamSummary(runId, {
-            force: Boolean(body.force),
-          });
+        if (req.method === "POST" && sub === "report") {
+          return sendJson(
+            res,
+            200,
+            engine.addDirectorReport(runId, await readBody(req)),
+          );
+        }
+        if (req.method === "POST" && (sub === "sync-reports" || sub === "summarize")) {
+          const out = await engine.syncDirectorReports(runId);
           return sendJson(res, 200, { ok: true, ...out });
         }
       }

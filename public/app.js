@@ -11,7 +11,7 @@ let cfg,
   spec,
   tpl,
   guard,
-  selection = "history",
+  selection = "thread",
   navLayer = "detail",
   seq = 0,
   actions = [],
@@ -88,13 +88,13 @@ async function api(path, body, method) {
 async function deleteGoal(item) {
   if (
     !confirm(
-      `Delete goal "${item.title}"? This removes its saved run file and status history.`,
+      `Delete goal "${item.title}"? This removes its saved run file.`,
     )
   )
     return;
   await api("runs/" + encodeURIComponent(item.id), null, "DELETE");
   notice(`Deleted "${item.title}"`);
-  if (r?.id === item.id) selection = "history";
+  if (r?.id === item.id) selection = "thread";
   await load(r?.id === item.id ? undefined : r?.id);
 }
 async function load(id = r?.id) {
@@ -150,17 +150,25 @@ function render() {
  ${btn("+ Explore idea", think)}
  ${btn("+ New run", newRun, "primary")}`;
   $("#runs").onchange = (e) => {
-    selection = "history";
+    selection = "thread";
     navLayer = "detail";
     load(e.target.value).catch(report);
   };
-  const sum = r.teamSummary;
+  const reports = r.directorReports || [];
+  const latestRep =
+    reports.find((x) => x.author === "director") || reports[0] || null;
+  const directorMember = (r.teamMembers || []).find(
+    (m) => m.role === "director" && m.status !== "retired",
+  );
+  const mainThreadLink =
+    r.context?.controlThreadLink || directorMember?.link || null;
+  const mainThreadHref = toT3Href(mainThreadLink);
   $("#now").innerHTML =
-    `<div class="now-copy grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Team focus"} · ${esc(tpl.name)}</div>
- <h1>${esc(sum?.headline || (r.summarizerRunning ? "Generating agent updates…" : r.summaryError ? "Local summaries unavailable" : "Waiting for agent updates"))}</h1>
- <small>${esc(r.summaryError || [sum ? time(sum.at) : "", cfg.config.summaryModel, r.summarizerRunning ? "Updating…" : r.summaryPending ? "Update pending" : ""].filter(Boolean).join("  ·  "))}</small></div>
- <div class="now-actions">${btn("Refresh", () => post("summarize", { force: true }), "", r.summarizerRunning ? "disabled" : "")}
- ${pick("Status history", "history")}${waiting ? pick("Review now", "gate", "primary") : ""}</div>`;
+    `<div class="now-copy grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Main thread"} · ${esc(tpl.name)}</div>
+ <h1>${esc(latestRep?.headline || r.lastTransition || r.goal || "Waiting for director report")}</h1>
+ <small>${esc([latestRep ? time(latestRep.at) : "", latestRep?.model || directorMember?.model || spec.director?.model || "", reports.length ? `${reports.length} report${reports.length === 1 ? "" : "s"}` : ""].filter(Boolean).join("  ·  "))}</small></div>
+ <div class="now-actions">${mainThreadHref ? `<a href="${esc(mainThreadHref)}" rel="noreferrer" target="_blank">Open main thread ↗</a>` : ""}${mainThreadLink && cfg.orchestrator?.available ? btn("Sync", () => post("sync-reports")) : ""}
+ ${pick("Main thread", "thread")}${waiting ? pick("Review now", "gate", "primary") : ""}</div>`;
   $("#goals").innerHTML =
     navLayer === "goals"
       ? `<div class="nav-layer-goals">${heading(
@@ -172,7 +180,7 @@ function render() {
               `<div class="row" style="gap:4px;align-items:stretch">${btn(
                 `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">${x.traceabilityCount ? esc(x.traceabilityCount) : ""} ›</span></span>`,
                 () => {
-                  selection = "history";
+                  selection = "thread";
                   navLayer = "detail";
                   return load(x.id);
                 },
@@ -245,11 +253,22 @@ function render() {
   if (selection === "search") search(query);
 }
 function roleState(key) {
-  const statuses = (r.statuses || []).filter((s) => s.role === key);
+  const activities = Object.values(r.activity || {})
+    .filter((a) => a.role === key)
+    .map((a) => ({
+      role: a.role,
+      model: a.model,
+      state: a.state,
+      text: a.work,
+    }));
+  const members = (r.teamMembers || []).filter(
+    (m) => m.role === key && m.status !== "retired",
+  );
   const latest =
-    statuses.find((x) => ["running", "blocked", "waiting"].includes(x.state)) ||
-    statuses.at(-1);
+    activities.find((x) => ["running", "blocked", "waiting"].includes(x.state)) ||
+    activities.at(-1);
   const states = steps[key].map((k) => r.nodes[k].status);
+  const memberActive = members.some((m) => m.status === "active");
   const state = r.paused
     ? "paused"
     : key === "auditor"
@@ -260,9 +279,10 @@ function roleState(key) {
           ["running", "waiting_human", "failed"].includes(s),
         ) ||
         latest?.state ||
+        (memberActive && key === "director" ? "active" : null) ||
         states.find((s) => s === "passed") ||
         "idle";
-  return { state, statuses, latest };
+  return { state, statuses: activities, latest, members };
 }
 function renderTeamMap() {
   const rs = Object.fromEntries(
@@ -336,17 +356,16 @@ function roleCard(key, info = roleState(key)) {
     `role st-${cssState}`,
   );
 }
-function timeline(keys) {
-  const rows = (r.statusHistory || []).filter(
-    (x) => !keys || keys.includes(x.role),
-  );
+function reportFeed() {
+  const rows = r.directorReports || [];
   return (
     rows
       .map(
         (x) =>
-          `<article class="event ${esc(x.role)}"><h3>${esc(spec[x.role]?.label || "Team")}</h3><time>${time(x.at)} · ${esc(x.model || x.by) + (x.key?.startsWith("agent:") ? " · " + esc(x.key.slice(6)) : "")}</time><p>${esc(x.text)}</p></article>`,
+          `<article class="event ${x.author === "user" ? "user" : "director"}"><h3>${esc(x.author === "user" ? "You" : spec.director?.label || "Director")}</h3><time>${time(x.at)}${x.model && x.author !== "user" ? " · " + esc(x.model) : ""}</time><p>${esc(x.text)}</p></article>`,
       )
-      .join("") || "<p>No saved updates yet.</p>"
+      .join("") ||
+    "<p class=\"small\">No short reports posted yet. The top-level model posts brief checkpoint updates in its main thread.</p>"
   );
 }
 function toT3Href(raw) {
@@ -384,14 +403,22 @@ const details = (label, data) =>
     : "";
 function inspect() {
   const [kind, id, other] = selection.split(":");
-  if (kind === "history" || kind === "pair")
+  const directorMember = (r.teamMembers || []).find(
+    (m) => m.role === "director" && m.status !== "retired",
+  );
+  const mainThreadLink =
+    r.context?.controlThreadLink || directorMember?.link || null;
+  if (kind === "thread" || kind === "history" || kind === "pair")
     return (
-      heading(kind === "pair" ? "Shared activity" : "Status history") +
-      (kind === "history"
-        ? `<small>Newest first · Up to 500 updates</small>`
-        : `<p>${esc(spec[id].label)} ↔ ${esc(spec[other].label)}</p>`) +
+      heading(
+        kind === "pair" ? "Team channel" : "Main thread",
+        `<div class="row">${link(mainThreadLink)}${btn("+ Note", addReport, "flat", 'title="Add short report or note"')}</div>`,
+      ) +
+      (kind === "pair"
+        ? `<p>${esc(spec[id].label)} ↔ ${esc(spec[other].label)}</p>`
+        : `<small>Short reports from the top-level model · Main conversation between you and the team</small>`) +
       "<hr>" +
-      timeline(kind === "pair" ? [id, other] : null)
+      reportFeed()
     );
   if (kind === "search")
     return (
@@ -437,7 +464,7 @@ function inspect() {
       (r.paused ? "" : "<small>Pause before rewinding.</small>")
     );
   if (kind === "gate" && r.status !== "waiting_human")
-    return heading("Decision recorded") + timeline();
+    return heading("Decision recorded") + reportFeed();
   if (kind === "gate") {
     const design = r.currentNode === "gate_design";
     return (
@@ -546,6 +573,14 @@ function inspect() {
   const s = spec[kind];
   if (!s) return "";
   const audit = r.healthAudits.at(-1);
+  const memberLinks = (r.teamMembers || [])
+    .filter((m) => m.role === kind && m.status !== "retired" && m.link)
+    .map((m) => link(m.link));
+  const stepLinks = steps[kind]
+    .flatMap((k) => r.nodes[k].threads)
+    .map((t) => link(t.link));
+  const threadLinks = [...new Set([...memberLinks, ...stepLinks])].filter(Boolean);
+  const roleFacts = Object.values(r.activity || {}).filter((a) => a.role === kind);
   return (
     heading(s.label) +
     `<p>${esc(s.summary)}</p><small>${esc(s.model)} · ${esc(s.effort)}</small>` +
@@ -563,16 +598,17 @@ function inspect() {
           : "")
       : "") +
     (kind === "thinking" ? btn("+ Explore an idea", think, "block") : "") +
-    steps[kind]
-      .flatMap((k) => r.nodes[k].threads)
-      .map((t) => link(t.link))
-      .join(" ") +
+    (threadLinks.length ? `<div class="row" style="margin:10px 0">${threadLinks.join(" ")}</div>` : "") +
+    (roleFacts.length
+      ? `<hr>${roleFacts.map((f) => `<p class="small"><b>${esc(f.state)}</b> · ${esc(f.model)}<br>${esc(f.work)}</p>`).join("")}`
+      : "") +
     `<details><summary>Responsibilities and checks</summary>${["owns", "neverTouches", "criteria"].map((k) => `<h3>${{ owns: "Owns", neverTouches: "Out of scope", criteria: "Success checks" }[k]}</h3>` + (s[k] || []).map((x) => `<p>${esc(x.title ? x.title + " · " + x.detail : x)}</p>`).join("")).join("")}</details>` +
     (kind === "harness"
       ? details("Verification", r.nodes.det_gate.output)
       : "") +
     "<hr>" +
-    timeline([kind])
+    heading("Main thread") +
+    reportFeed()
   );
 }
 function field(name, label, optional = false) {
@@ -636,7 +672,7 @@ function newRun() {
           designQuestions: data.question ? [data.question] : [],
         },
       );
-      selection = "history";
+      selection = "thread";
       await load(result.run.id);
     },
   );
@@ -662,6 +698,13 @@ function task(bucket) {
 function risk() {
   ask("New risk", field("title", "Risk") + field("detail", "Impact"), (d) =>
     post("risks", d),
+  );
+}
+function addReport() {
+  ask(
+    "Post to main thread",
+    `<label>Short report or note<textarea name="text" required placeholder="Brief update, decision, or checkpoint note…"></textarea></label>`,
+    (d) => post("report", { author: "user", text: d.text }),
   );
 }
 function criterion() {
@@ -726,7 +769,7 @@ function search(query = "") {
       ...r.backlog.map((x) => [x.title, "task:" + x.id]),
       ...r.traceability.map((x, i) => [x.title, "criterion:" + i]),
       ["Risk register", "risks"],
-      ["Status history", "history"],
+      ["Main thread", "thread"],
       ["Stop conditions", "guard"],
     ]
       .filter(([l]) => l.toLowerCase().includes(input.value.toLowerCase()))

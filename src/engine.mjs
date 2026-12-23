@@ -1,4 +1,3 @@
-import { refresh, schedule, observe } from "./status.mjs";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +25,7 @@ import {
   runDryNode,
   openHumanGateThread,
   fetchThreadInterventions,
+  fetchDirectorThreadMessages,
   launchThinkingThread,
   notifyConsolidatorThread,
 } from "./orchestrator-adapter.mjs";
@@ -331,8 +331,37 @@ export class StudioEngine extends EventEmitter {
       })),
       auditorRunning: false,
       auditorError: null,
-      teamSummary: null,
-      summarizerRunning: false,
+      directorReports: [
+        {
+          id: "rep-demo-2",
+          at: new Date(Date.now() - 4 * 60_000).toISOString(),
+          author: "director",
+          model: "Director",
+          headline:
+            seed.backlog?.[0]?.title
+              ? `Working on "${seed.backlog[0].title}" — verifying acceptance checks.`
+              : "Active slice underway — verifying acceptance checks.",
+          text:
+            seed.backlog?.[0]?.notes ||
+            "Active roadmap slice is underway in an isolated worktree. Next checkpoint will report verified pass/fail checks before your review.",
+          threadId: null,
+          link: null,
+          position: null,
+        },
+        {
+          id: "rep-demo-1",
+          at: new Date(Date.now() - 18 * 60_000).toISOString(),
+          author: "director",
+          model: "Director",
+          headline: `Started "${seed.title || tpl.name}" with active roadmap checks.`,
+          text:
+            seed.goal ||
+            "Milestone brief approved and assigned to the sole worker. All acceptance criteria and open risks are live on the board.",
+          threadId: null,
+          link: null,
+          position: null,
+        },
+      ],
       events: [],
       history: [],
     };
@@ -449,6 +478,9 @@ export class StudioEngine extends EventEmitter {
       healthAudits: spec.healthAudits || [],
       auditorRunning: false,
       auditorError: null,
+      directorReports: Array.isArray(spec.directorReports)
+        ? spec.directorReports.map((rep) => this.normalizeDirectorReport(rep)).filter(Boolean)
+        : [],
       events: spec.events || [],
       history: spec.history || [],
     };
@@ -1533,8 +1565,196 @@ export class StudioEngine extends EventEmitter {
     return { run, audit: entry };
   }
 
-  refreshTeamSummary(runId, options) {
-    return refresh(this, this.getRun(runId), options);
+  normalizeDirectorReport(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const text = String(raw.text || "").trim();
+    if (!text) return null;
+    const author = raw.author === "user" ? "user" : "director";
+    const firstSentence = text
+      .replace(/\s+/g, " ")
+      .split(/(?<=[.!?])\s+/)[0]
+      .trim();
+    const rawHeadline = String(raw.headline || firstSentence || text).trim();
+    const headline =
+      rawHeadline.length > 160
+        ? rawHeadline.slice(0, 157).replace(/\s+\S*$/, "") + "…"
+        : rawHeadline;
+    return {
+      id: raw.id || `rep-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 5)}`,
+      at: raw.at || new Date().toISOString(),
+      author,
+      model: raw.model ? String(raw.model).slice(0, 80) : author === "user" ? "You" : "Director",
+      headline,
+      text: text.slice(0, 2000),
+      threadId: raw.threadId || null,
+      link: raw.link || null,
+      position:
+        raw.position !== undefined && raw.position !== null
+          ? Number(raw.position)
+          : null,
+    };
+  }
+
+  addDirectorReport(
+    runId,
+    {
+      text,
+      headline = "",
+      author = "director",
+      model = null,
+      threadId = null,
+      link = null,
+      position = null,
+      at = null,
+    } = {},
+  ) {
+    const run = this.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.directorReports = Array.isArray(run.directorReports)
+      ? run.directorReports
+      : [];
+    const directorMember = (run.teamMembers || []).find(
+      (m) => m.role === "director" && m.status !== "retired",
+    );
+    const resolvedThreadId =
+      threadId ||
+      run.context?.controlThreadId ||
+      directorMember?.threadId ||
+      null;
+    const resolvedLink =
+      link ||
+      run.context?.controlThreadLink ||
+      directorMember?.link ||
+      null;
+    const resolvedModel =
+      model ||
+      (author === "user" ? "You" : directorMember?.model || "Director");
+
+    const entry = this.normalizeDirectorReport({
+      text,
+      headline,
+      author,
+      model: resolvedModel,
+      threadId: resolvedThreadId,
+      link: resolvedLink,
+      position,
+      at,
+    });
+    if (!entry) throw new Error("Report text is required.");
+
+    if (entry.position !== null) {
+      const idx = run.directorReports.findIndex(
+        (r) =>
+          r.position === entry.position &&
+          (!r.threadId || !entry.threadId || r.threadId === entry.threadId),
+      );
+      if (idx >= 0) {
+        run.directorReports[idx] = { ...run.directorReports[idx], ...entry, id: run.directorReports[idx].id };
+        this.saveRun(run);
+        return { ok: true, report: run.directorReports[idx], updated: true };
+      }
+    } else if (
+      run.directorReports[0] &&
+      run.directorReports[0].author === entry.author &&
+      run.directorReports[0].text === entry.text
+    ) {
+      return { ok: true, report: run.directorReports[0], deduplicated: true };
+    }
+
+    run.directorReports = [entry, ...run.directorReports].slice(0, 200);
+    if (resolvedThreadId && !run.context.controlThreadId)
+      run.context.controlThreadId = resolvedThreadId;
+    if (resolvedLink && !run.context.controlThreadLink)
+      run.context.controlThreadLink = resolvedLink;
+    if (entry.author === "director") run.lastTransition = entry.headline;
+    this.recordEvent(run, "director_report", entry.headline);
+    this.saveRun(run);
+    return { ok: true, report: entry };
+  }
+
+  async syncDirectorReports(
+    runId,
+    { fetchMessages = fetchDirectorThreadMessages } = {},
+  ) {
+    const run = this.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.syncTeamMembers(run);
+    const directorMember = (run.teamMembers || []).find(
+      (m) => m.role === "director" && m.status !== "retired",
+    );
+    const threadId =
+      run.context?.controlThreadId || directorMember?.threadId || null;
+    if (!threadId) {
+      return {
+        synced: 0,
+        threadId: null,
+        reports: run.directorReports || [],
+      };
+    }
+
+    const snap = await fetchMessages(threadId, { env: this.env });
+    if (snap.link) run.context.controlThreadLink = snap.link;
+    const incoming = Array.isArray(snap.messages) ? snap.messages : [];
+    run.directorReports = Array.isArray(run.directorReports)
+      ? run.directorReports
+      : [];
+
+    let synced = 0;
+    const chronological = [...incoming].reverse();
+    for (const msg of chronological) {
+      const normalized = this.normalizeDirectorReport({
+        ...msg,
+        threadId,
+        link: msg.link || snap.link || run.context?.controlThreadLink || null,
+        model: msg.model || snap.model || directorMember?.model || "Director",
+      });
+      if (!normalized) continue;
+      const existingIdx =
+        normalized.position !== null
+          ? run.directorReports.findIndex(
+              (x) =>
+                x.position === normalized.position &&
+                (!x.threadId || x.threadId === threadId),
+            )
+          : run.directorReports.findIndex(
+              (x) =>
+                x.author === normalized.author && x.text === normalized.text,
+            );
+      if (existingIdx >= 0) {
+        run.directorReports[existingIdx] = {
+          ...run.directorReports[existingIdx],
+          ...normalized,
+          id: run.directorReports[existingIdx].id,
+        };
+      } else {
+        run.directorReports.unshift(normalized);
+        synced += 1;
+      }
+    }
+
+    run.directorReports.sort((a, b) => {
+      if (a.position !== null && b.position !== null && a.threadId === b.threadId) {
+        return b.position - a.position;
+      }
+      return String(b.at || "").localeCompare(String(a.at || ""));
+    });
+    run.directorReports = run.directorReports.slice(0, 200);
+    const latestDir = run.directorReports.find((x) => x.author === "director");
+    if (latestDir) run.lastTransition = latestDir.headline;
+    if (synced > 0) {
+      this.recordEvent(
+        run,
+        "director_synced",
+        `Synced ${synced} message(s) from main Director thread.`,
+      );
+    }
+    this.saveRun(run);
+    return {
+      synced,
+      threadId,
+      link: run.context.controlThreadLink || null,
+      reports: run.directorReports,
+    };
   }
 
   ensureStopAndPauseState(run, { isLegacyAttached = false } = {}) {
@@ -1554,6 +1774,7 @@ export class StudioEngine extends EventEmitter {
     if (!run.teamDefinition)
       run.teamDefinition = this.normalizeTeamDefinition();
     if (!Array.isArray(run.teamMembers)) run.teamMembers = [];
+    if (!Array.isArray(run.directorReports)) run.directorReports = [];
 
     if (!run.stopBudget) {
       const sc = resolveStopConditions(this.config, run.profile);
@@ -2011,16 +2232,15 @@ export class StudioEngine extends EventEmitter {
         const summary = "Attached worker: " + snap.status;
 
         if (run.paused) return;
-        observe(
-          run,
-          snap.latestText?.slice(0, 600),
-          snap.interventions
-            .findLast((i) => i.actor === "reviewer")
-            ?.challenge?.slice(0, 600),
-        );
         run.interventions = snap.interventions.map(
           ({ position, actor, state }) => ({ position, actor, state }),
         );
+        if (
+          run.context?.controlThreadId &&
+          run.context.controlThreadId !== threadId
+        ) {
+          this.syncDirectorReports(run.id).catch(() => {});
+        }
         if (run.interventions.length > prevInterventions) {
           const newest = run.interventions[run.interventions.length - 1];
           this.recordEvent(
@@ -2131,9 +2351,7 @@ export class StudioEngine extends EventEmitter {
             data.status = "paused";
             data.paused = true;
           }
-          data.summarizerRunning = false;
           this.runs.set(data.id, data);
-          if (data.summaryPending) schedule(this, data);
           if (isAttachedLive && !data.paused) {
             this.startAttachedMonitor(
               data.id,
@@ -2150,7 +2368,6 @@ export class StudioEngine extends EventEmitter {
 
   saveRun(run) {
     if (!/^[a-zA-Z0-9_-]{1,120}$/.test(run.id)) throw Error("Invalid run ID");
-    schedule(this, run);
     run.updatedAt = new Date().toISOString();
     const file = path.join(this.runsDir, run.id + ".json");
     const tmp = file + "." + process.pid + ".tmp";
@@ -2229,7 +2446,9 @@ export class StudioEngine extends EventEmitter {
       pausedReason: run.pausedReason || null,
       stopReason: run.stopReason || null,
       stopGuard: this.getStopGuardMetrics(run),
-      teamSummary: run.teamSummary || null,
+      latestReport: (run.directorReports || [])[0] || null,
+      reportsCount: (run.directorReports || []).length,
+      controlThreadLink: run.context?.controlThreadLink || null,
       workspaceLock: this.workspaceLock.status(),
     };
   }
@@ -2344,8 +2563,7 @@ export class StudioEngine extends EventEmitter {
       healthAudits: [],
       auditorRunning: false,
       auditorError: null,
-      teamSummary: null,
-      summarizerRunning: false,
+      directorReports: [],
       events: [],
       history: [],
     };
@@ -2635,6 +2853,17 @@ export class StudioEngine extends EventEmitter {
             "waiting_human",
             `Waiting for human lead (${nodeId}).`,
           );
+          this.addDirectorReport(run.id, {
+            author: "director",
+            headline:
+              nodeId === "gate_design"
+                ? "Milestone brief is ready for your sign-off."
+                : "Candidate build delivered — ready for your review.",
+            text:
+              nodeId === "gate_design"
+                ? `Brief prepared for "${run.title}". Review the scope and pre-registered checks, then approve or request revisions.`
+                : `Delivered candidate for "${run.title}"${run.context.deliveryResult?.artifactPath ? ` (${run.context.deliveryResult.artifactPath})` : ""}. ${run.context.deliveryResult?.reviewInstructions || "Ready for your review."}`,
+          });
           this.recordCheckpoint(run, `Waiting at ${nodeId}`);
           this.saveRun(run);
           break;

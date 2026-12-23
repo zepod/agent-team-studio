@@ -24,7 +24,7 @@ if (!response.ok) throw Error(await response.text());
 
 Reuse the ID for each report from that agent. Use letters, digits, hyphens or underscores, up to 60 characters. Choose a role of `thinking`, `consolidator`, `worker` or `auditor`. Valid states are `running`, `waiting`, `blocked` and `finished`. Send a final update when an agent finishes. Facts are limited to 600 characters. Keep credentials, chat logs and sensitive material out of reports.
 
-The latest fact per agent is stored locally. The UI shows generated text and timestamps. Read `statuses`, `teamSummary`, `summaryPending`, `summaryError` and `statusHistory` from `GET /api/runs/<id>`. Force a refresh by posting `{"force":true}` to `/api/runs/<id>/summarize`. The two levels use the same local Ollama model. One changed agent normally costs two local generations. No fallback to a paid model is configured.
+The latest fact per agent is stored locally for role cards. The top-level Director posts short checkpoint reports directly via `POST /api/runs/<id>/report` (or MCP `studio_report`) with `{ text, headline?, author?, model? }`, which populate Studio's top banner and right sidebar (`directorReports`). When a live Director thread is bound (`context.controlThreadId`), Studio can also sync messages directly via `POST /api/runs/<id>/sync-reports`. No local summarizer model is needed.
 
 ## MCP
 
@@ -42,7 +42,7 @@ Keep the dashboard running. Register a stdio server with your client using a com
 }
 ```
 
-Ask agents to use `studio_status` to discover the board, then `studio_activity` with the same fields as above plus `runId`. Other tools include `studio_update_backlog`, `studio_update_risk`, `studio_link_thread`, `studio_summarize` and `studio_health_audit`. Always provide the intended run ID. A client with tool access can also approve gates and control workflows. Use trusted clients only. Some tools can write directly to local run files when the HTTP server is unavailable. Avoid concurrent writers.
+Ask agents to use `studio_status` to discover the board, `studio_report` for short progress reports from the top-level Director thread, and `studio_activity` for worker facts. Other tools include `studio_update_backlog`, `studio_update_risk`, `studio_link_thread`, `studio_reconcile`, and `studio_health_audit`. Always provide the intended run ID. A client with tool access can also approve gates and control workflows. Use trusted clients only. Some tools can write directly to local run files when the HTTP server is unavailable. Avoid concurrent writers.
 
 ## Experimental T3 Code workflow
 

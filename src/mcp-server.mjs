@@ -347,12 +347,22 @@ const TOOLS = [
     },
   },
   {
-    name: "studio_summarize",
+    name: "studio_report",
     description:
-      "Generate or refresh the concise 'Now Working On' team summary using the configured cheap summarizer model.",
+      "Post a short plain-language progress report from the top-level Director thread into Studio's main conversation rightbar.",
     inputSchema: {
       type: "object",
-      properties: { runId: { type: "string" }, force: { type: "boolean" } },
+      properties: {
+        runId: { type: "string" },
+        text: { type: "string", maxLength: 2000 },
+        headline: { type: "string", maxLength: 160 },
+        author: { type: "string", enum: ["director", "user"] },
+        model: { type: "string" },
+        threadId: { type: "string" },
+        link: { type: "string" },
+        position: { type: "integer" },
+      },
+      required: ["text"],
     },
   },
   {
@@ -382,10 +392,7 @@ const TOOLS = [
 
 async function tryHttp(method, endpoint, body = null) {
   const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    endpoint.endsWith("/summarize") ? 180000 : 10000,
-  );
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const res = await fetch(`${API_BASE}${endpoint}`, {
       method,
@@ -462,12 +469,13 @@ export async function handleToolCall(name, args = {}) {
             title: detail.title,
             status: detail.status,
             paused: detail.paused,
-            team: detail.teamSummary,
+            latestReport: (detail.directorReports || [])[0] || null,
+            reportsCount: (detail.directorReports || []).length,
+            controlThreadLink: detail.context?.controlThreadLink || null,
             teamDefinition: detail.teamDefinition || null,
             teamMembers: detail.teamMembers || [],
             teamAlignment: detail.teamAlignment || null,
             boundScheduleIds: detail.options?.boundScheduleIds || [],
-            statuses: detail.statuses,
             currentNode: detail.currentNode,
             openRisks: (detail.risks || []).filter(
               (r) => r.status !== "resolved",
@@ -627,9 +635,9 @@ export async function handleToolCall(name, args = {}) {
       path: "activity",
       fn: (e) => e.reportActivity(runId, args),
     },
-    studio_summarize: {
-      path: "summarize",
-      fn: (e) => e.refreshTeamSummary(runId, { force: Boolean(args.force) }),
+    studio_report: {
+      path: "report",
+      fn: (e) => e.addDirectorReport(runId, args),
     },
     studio_rewind: {
       path: "rewind",

@@ -499,12 +499,17 @@ progress {
   border-radius: 50%;
   background: #687b90;
 }
-.event.team:before {
+.event.team:before,
+.event.director:before {
   background: var(--mint);
+}
+.event.user:before {
+  background: var(--blue);
 }
 .event p {
   margin: 5px 0 0;
   color: #d9e1eb;
+  white-space: pre-wrap;
 }
 .event time {
   display: block;

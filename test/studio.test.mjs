@@ -42,63 +42,76 @@ for (const templateId of [
     assert.equal(r.status, "completed");
   });
 
-test("team input contains only smaller statuses, updates are incremental and history survives reload", async (t) => {
+test("director short reports persist, deduplicate, and replace summary/history", async (t) => {
   const { engine: e, options } = setup(t),
     r = e.createDemoRun();
-  const calls = [];
-  const infer = async (model, data, team) => {
-    assert.equal(model, "qwen2.5:1.5b");
-    calls.push(data);
-    if (team) {
-      assert.ok(data.every((x) => Object.keys(x).join() === "role,status"));
-      assert.ok(!JSON.stringify(data).includes("private"));
-      return "team " + calls.length;
-    }
-    return "short " + calls.length;
-  };
-  await e.refreshTeamSummary(r.id, { infer });
-  const n = calls.length;
-  assert.ok(n >= 3);
-  await e.refreshTeamSummary(r.id, { infer });
-  assert.equal(calls.length, n);
-  e.reportActivity(r.id, {
-    role: "worker",
-    model: "small",
-    state: "running",
-    id: "a",
-    work: "private task data",
+  assert.ok(r.directorReports.length >= 1);
+
+  const first = e.addDirectorReport(r.id, {
+    author: "director",
+    model: "gpt-6.3-astra",
+    text: "Verified outbreak containment on seed 22. Next: shelter and grazing pass.",
   });
-  await e.refreshTeamSummary(r.id, { infer });
-  assert.equal(calls.length, n + 2);
+  assert.equal(first.report.headline, "Verified outbreak containment on seed 22.");
+
+  const dup = e.addDirectorReport(r.id, {
+    author: "director",
+    model: "gpt-6.3-astra",
+    text: "Verified outbreak containment on seed 22. Next: shelter and grazing pass.",
+  });
+  assert.equal(dup.deduplicated, true);
+
   const saved = new StudioEngine(options).getRun(r.id);
-  assert.deepEqual(saved.statusHistory, r.statusHistory);
-  assert.equal(saved.statusHistory.filter((x) => x.role === "team").length, 2);
-  assert.equal(saved.statusHistory[0].text, saved.teamSummary.headline);
+  assert.equal(saved.directorReports[0].headline, "Verified outbreak containment on seed 22.");
+  assert.equal(e.summarizeRun(saved).latestReport.text, first.report.text);
+  assert.equal(saved.teamSummary, undefined);
+  assert.equal(saved.statusHistory, undefined);
 });
 
-test("failed refresh preserves prior updates, rejects outdated output and unlocks retries", async (t) => {
-  const { engine: e } = setup(t),
-    r = e.createDemoRun();
-  await e.refreshTeamSummary(r.id, { infer: async () => "original" });
-  const result = await e.refreshTeamSummary(r.id, {
-    force: true,
-    infer: async () => {
-      e.updateBacklogItem(r.id, { title: "New", bucket: "active" });
-      return "old";
-    },
+test("syncDirectorReports pulls main thread conversation without duplicates", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-director-sync",
+    title: "Director thread sync",
+    goal: "Keep rightbar synced with main thread",
+    context: { controlThreadId: "thread-main-1" },
   });
-  assert.ok(result.stale);
-  await e.refreshTeamSummary(r.id, {
-    infer: async () => {
-      throw Error("offline");
-    },
-  });
-  assert.match(r.summaryError, /offline/);
-  assert.equal(r.teamSummary.headline, "original");
-  assert.equal(r.summarizerRunning, false);
-  assert.ok(!r.statusHistory.some((x) => x.text === "old"));
-  await e.refreshTeamSummary(r.id, { infer: async () => "new" });
-  assert.equal(r.teamSummary.headline, "new");
+
+  const fetchMessages = async (threadId) => {
+    assert.equal(threadId, "thread-main-1");
+    return {
+      threadId,
+      link: "[Main](t3-thread://v2/env/thread-main-1)",
+      model: "gpt-6.3-astra",
+      messages: [
+        {
+          position: 5,
+          author: "director",
+          model: "gpt-6.3-astra",
+          text: "Packaged build ready. Two checks passed; one risk remains open.",
+          at: "2026-12-23T02:10:00.000Z",
+        },
+        {
+          position: 3,
+          author: "user",
+          model: "You",
+          text: "Keep the meadow open without quotas.",
+          at: "2026-12-23T02:05:00.000Z",
+        },
+      ],
+    };
+  };
+
+  const first = await e.syncDirectorReports(r.id, { fetchMessages });
+  assert.equal(first.synced, 2);
+  assert.equal(r.directorReports.length, 2);
+  assert.equal(r.directorReports[0].position, 5);
+  assert.equal(r.directorReports[1].author, "user");
+  assert.equal(r.context.controlThreadLink, "[Main](t3-thread://v2/env/thread-main-1)");
+
+  const second = await e.syncDirectorReports(r.id, { fetchMessages });
+  assert.equal(second.synced, 0);
+  assert.equal(r.directorReports.length, 2);
 });
 
 test("pause retains checks, risk progress and checkpoint", async (t) => {

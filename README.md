@@ -16,17 +16,11 @@ npm start
 
 Open [localhost:4321](http://127.0.0.1:4321). On Windows, double-click **Start Studio.cmd** to start the server and open the dashboard together. Your first visit creates a fictional game project. No paid agents are launched.
 
-### Enable automatic status updates
+### Main thread reports
 
-Install [Ollama](https://ollama.com/), start its local server, then run
+Studio's right sidebar shows the **Main thread**—short, plain-language reports from the top-level Director model (the primary conversation between you and the team). No local Ollama summarizer is required.
 
-```sh
-ollama pull qwen2.5:1.5b
-```
-
-Click **Refresh** if the board was already open. Both levels of the status display use this small local model. Studio waits 2.5 seconds after changes, summarizes each changed agent or workflow step, then gives the model only those current status lines for the team headline. Active work takes priority over finished steps. Unchanged inputs are reused. Refresh explicitly regenerates the batch.
-
-Click a role for its updates or an arrow to see both roles together. The inspector retains up to 500 changes per run, newest first. Identical consecutive text is skipped. A failed refresh keeps the last successful result and shows an error. Without Ollama the board still works, but generated updates are unavailable. Model output can misstate progress. Use acceptance checks and evidence for decisions.
+The Director posts concise checkpoint reports directly via `studio_report` (or `POST /api/runs/<id>/report`), and in live mode Studio can also sync messages directly from the bound Director thread (`POST /api/runs/<id>/sync-reports`). The banner at the top highlights the latest Director report with a one-click link to open the main thread in T3 Code.
 
 ## Try it in five minutes
 
@@ -37,7 +31,7 @@ Click a role for its updates or an arrow to see both roles together. The inspect
 
 ## Connect real work
 
-For an existing agent team, use the [activity API or MCP tools](docs/integrations.md). A stable agent ID keeps independent histories even when two workers share a model. Agents report work facts, and the local summarizer writes the visible updates. Freshness depends on incoming activity. There is no model polling loop.
+For an existing agent team, use the [reports API or MCP tools](docs/integrations.md). The top-level Director posts short progress reports (`studio_report`), which appear directly in the right sidebar and top banner, while workers report factual status (`studio_activity`) and update task criteria and risks. There is no summary model or polling loop.
 
 The optional **Live** workflow targets a compatible T3 Code bridge. It can launch billable threads, execute a configured command and ask the delivery agent to merge a candidate. Read the [setup and limitations](docs/integrations.md) before enabling it. This adapter is experimental.
 
@@ -45,12 +39,12 @@ The optional **Live** workflow targets a compatible T3 Code bridge. It can launc
 
 Game Development is the default. Software Engineering and Research Simulation are included. Copy [the game template](templates/game-dev.json), change its unique lowercase ID and name, edit role labels, responsibilities, rubrics, presets and demo data, then restart Studio. IDs use letters, digits and hyphens. The six role keys are fixed so the workflow and relationship filters stay connected.
 
-Copy [the workspace configuration](config/workspace.json) to `config/workspace.local.json` for personal settings. Select a `defaultTemplate`, adjust profile budgets, or change `orchestrator.models.summarizer.model` to another locally installed small model with a size tag. Use [the environment example](.env.example) for port and webhook overrides in `.env.local`. Set `STUDIO_AUTO_SUMMARY=0` for manual refresh only.
+Copy [the workspace configuration](config/workspace.json) to `config/workspace.local.json` for personal settings. Select a `defaultTemplate` or adjust profile budgets. Use [the environment example](.env.example) for port and webhook overrides in `.env.local`.
 
 ## Privacy and development
 
-This is a single-user loopback service without authentication. Keep the port private and use trusted local software. Run data is stored unencrypted in `runs/`. It can include work facts, outputs, paths, identifiers and checkpoints. Never publish run files or private templates. Configured live providers and webhooks receive data needed for their actions. Automatic status generation calls only local Ollama.
+This is a single-user loopback service without authentication. Keep the port private and use trusted local software. Run data is stored unencrypted in `runs/`. It can include short director reports, work facts, outputs, paths, identifiers and checkpoints. Never publish run files or private templates. Configured live providers and webhooks receive data needed for their actions.
 
-Use `npm test` to run the Node test suite. Tests use temporary workspaces and injected model responses. No API credentials, live bridge or Ollama installation are required. Contributions should include a focused regression test and fictional examples.
+Use `npm test` to run the Node test suite. Tests use temporary workspaces and injected adapters. No API credentials or live bridge are required. Contributions should include a focused regression test and fictional examples.
 
 [MIT license](LICENSE)

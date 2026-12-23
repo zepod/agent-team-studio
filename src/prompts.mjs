@@ -67,6 +67,7 @@ function formatBoardSnapshot(run) {
     ),
     `BOARD DISCIPLINE:`,
     `- Operate strictly according to \`teamDefinition\` (single-writer boundaries, event-driven coordination, every active team member represented as a T3 thread).`,
+    `- The top-level Director always posts short, plain-language reports in its main thread (the primary conversation with the user) and mirrors them via \`studio_report\` so Studio's rightbar stays in sync.`,
     `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
     `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
   ].join("\n");
@@ -257,7 +258,12 @@ export function buildDeliveryPrompt({
 }
 
 export function buildHealthAuditorPrompt({ run, reason, config, template }) {
-  const recentSteers = (run.statusHistory || []).slice(0, 12);
+  const recentReports = (run.directorReports || []).slice(0, 12).map((rep) => ({
+    at: rep.at,
+    author: rep.author,
+    headline: rep.headline,
+    text: rep.text,
+  }));
   const criteria = (run.traceability || []).map((t) => ({
     title: t.title,
     status: t.status,
@@ -275,6 +281,9 @@ export function buildHealthAuditorPrompt({ run, reason, config, template }) {
   const activeRisks = (run.risks || [])
     .filter((r) => r.status !== "resolved")
     .map((r) => ({ title: r.title, severity: r.severity, status: r.status }));
+  const workerLatest =
+    Object.values(run.activity || {}).find((a) => a.role === "worker")?.work ||
+    null;
 
   return [
     `ROLE: Independent On-Request ${template?.roles?.auditor?.label || "Team Health Auditor"} for ${config.name}.`,
@@ -290,14 +299,14 @@ export function buildHealthAuditorPrompt({ run, reason, config, template }) {
         template: template?.id || run.templateId,
         status: run.status,
         profile: run.profile,
+        teamDefinition: run.teamDefinition || null,
         counters: run.counters,
         totalInterventions: (run.interventions || []).length,
-        workerLatest:
-          run.statuses?.find((s) => s.role === "worker")?.text || null,
+        workerLatest,
         criteria,
         roadmap,
         activeRisks,
-        recentStatuses: recentSteers,
+        recentDirectorReports: recentReports,
       },
       null,
       2,

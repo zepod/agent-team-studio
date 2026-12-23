@@ -303,6 +303,52 @@ export async function fetchThreadInterventions(
 }
 
 /**
+ * Reads recent short reports and lead messages from the top-level Director thread (0 LLM tokens).
+ */
+export async function fetchDirectorThreadMessages(
+  threadId,
+  { env = process.env, limit = 30 } = {},
+) {
+  const res = await callOrchestratorMcp(
+    "t3_thread_read",
+    {
+      threadId,
+      view: "messages",
+      limit,
+      maxCharsPerItem: 1400,
+    },
+    env,
+  );
+  const thread = res.thread || {};
+  const model = thread.model || null;
+  const link = thread.link || null;
+  const items = (res.items || [])
+    .filter(
+      (it) =>
+        (it.type === "assistant_message" || it.type === "user_message") &&
+        it.text?.trim(),
+    )
+    .sort((a, b) => (b.position ?? 0) - (a.position ?? 0))
+    .map((it) => ({
+      position: it.position ?? null,
+      author: it.type === "user_message" && it.createdBy === "user" ? "user" : "director",
+      model: it.type === "user_message" ? "You" : model,
+      text: it.text.trim(),
+      at: it.updatedAt || new Date().toISOString(),
+      threadId,
+      link,
+    }));
+  return {
+    threadId,
+    title: thread.title || null,
+    link,
+    model,
+    status: thread.status || "unknown",
+    messages: items,
+  };
+}
+
+/**
  * Spawns a read-only Thinking Partner thread in the orchestrator.
  */
 export async function launchThinkingThread({
