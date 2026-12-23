@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +30,8 @@ import {
   launchThinkingThread,
   notifyConsolidatorThread,
   notifyDirectorCriteriaSync,
+  callOrchestratorMcp,
+  getOrchestratorStatus,
 } from "./orchestrator-adapter.mjs";
 import {
   WorkspaceLock,
@@ -116,6 +119,17 @@ export class StudioEngine extends EventEmitter {
     this.runs = new Map();
     this.activeExecutions = new Set();
     this.attachedMonitors = new Map();
+    this.sleepWhenDone = {
+      armed: false,
+      armedAt: null,
+      triggeredAt: null,
+      lastCheckAt: null,
+      quietStreak: 0,
+      busyReason: null,
+      status: "idle",
+      error: null,
+    };
+    this.sleepTimer = null;
     this.webhookQueuePath = path.join(runsDir, ".webhook-queue.json");
     fs.mkdirSync(runsDir, { recursive: true });
     this.loadExistingRuns();
@@ -2848,6 +2862,164 @@ export class StudioEngine extends EventEmitter {
 
   getRun(runId) {
     return this.runs.get(runId) || null;
+  }
+
+  getSleepWhenDone() {
+    return { ...this.sleepWhenDone };
+  }
+
+  triggerLocalSleep() {
+    if (process.platform === "win32") {
+      const child = spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)",
+        ],
+        { detached: true, stdio: "ignore", windowsHide: true },
+      );
+      child.unref();
+      return;
+    }
+    throw new Error(`Sleep PC is only supported on Windows (current: ${process.platform}).`);
+  }
+
+  async checkSleepWhenDone({
+    checkExternalBusy = null,
+    triggerSleep = null,
+  } = {}) {
+    if (!this.sleepWhenDone.armed) return this.getSleepWhenDone();
+    this.sleepWhenDone.lastCheckAt = new Date().toISOString();
+
+    const activeRuns = [...this.runs.values()].filter(
+      (r) =>
+        !r.settled &&
+        !r.paused &&
+        !r.options?.isDemo &&
+        (r.status === "running" ||
+          r.auditorRunning ||
+          this.activeExecutions.has(r.id)),
+    );
+    let busyReason = activeRuns.length
+      ? `${activeRuns.length} Studio run(s) still active`
+      : null;
+
+    if (!busyReason) {
+      if (typeof checkExternalBusy === "function") {
+        busyReason = await checkExternalBusy();
+      } else if (
+        getOrchestratorStatus(this.env).available &&
+        this.config.orchestrator?.projectId
+      ) {
+        try {
+          const res = await callOrchestratorMcp(
+            "t3_thread_list",
+            {
+              environmentId: this.config.orchestrator.environmentId,
+              projectId: this.config.orchestrator.projectId,
+              statuses: ["running", "starting", "queued", "waiting"],
+              includeSubagents: true,
+              limit: 20,
+            },
+            this.env,
+          );
+          const liveThreads = (res.threads || []).filter((t) => !t.settled);
+          if (liveThreads.length) {
+            busyReason = `${liveThreads.length} T3 thread(s) still active`;
+          }
+        } catch (err) {
+          busyReason = `Waiting for T3 check (${err.message})`;
+        }
+      }
+    }
+
+    if (busyReason) {
+      this.sleepWhenDone.quietStreak = 0;
+      this.sleepWhenDone.busyReason = busyReason;
+      this.emit("sleep:update", this.getSleepWhenDone());
+      return this.getSleepWhenDone();
+    }
+
+    this.sleepWhenDone.quietStreak += 1;
+    this.sleepWhenDone.busyReason =
+      this.sleepWhenDone.quietStreak < 2
+        ? "Confirming all threads are idle before sleep…"
+        : null;
+
+    if (this.sleepWhenDone.quietStreak >= 2) {
+      this.sleepWhenDone.armed = false;
+      this.sleepWhenDone.status = "triggered";
+      this.sleepWhenDone.triggeredAt = new Date().toISOString();
+      this.sleepWhenDone.busyReason = null;
+      if (this.sleepTimer) {
+        clearInterval(this.sleepTimer);
+        this.sleepTimer = null;
+      }
+      this.emit("sleep:update", this.getSleepWhenDone());
+      try {
+        const fn = triggerSleep || (() => this.triggerLocalSleep());
+        await fn();
+      } catch (err) {
+        this.sleepWhenDone.error = err.message;
+        this.emit("sleep:update", this.getSleepWhenDone());
+      }
+      return this.getSleepWhenDone();
+    }
+
+    this.emit("sleep:update", this.getSleepWhenDone());
+    return this.getSleepWhenDone();
+  }
+
+  setSleepWhenDone({
+    armed = true,
+    intervalMs = 15000,
+    checkExternalBusy = null,
+    triggerSleep = null,
+  } = {}) {
+    if (this.sleepTimer) {
+      clearInterval(this.sleepTimer);
+      this.sleepTimer = null;
+    }
+    if (!armed) {
+      this.sleepWhenDone = {
+        armed: false,
+        armedAt: null,
+        triggeredAt: this.sleepWhenDone.triggeredAt,
+        lastCheckAt: new Date().toISOString(),
+        quietStreak: 0,
+        busyReason: null,
+        status: "idle",
+        error: null,
+      };
+      this.emit("sleep:update", this.getSleepWhenDone());
+      return this.getSleepWhenDone();
+    }
+
+    this.sleepWhenDone = {
+      armed: true,
+      armedAt: new Date().toISOString(),
+      triggeredAt: null,
+      lastCheckAt: null,
+      quietStreak: 0,
+      busyReason: "Checking active team work…",
+      status: "armed",
+      error: null,
+    };
+    this.emit("sleep:update", this.getSleepWhenDone());
+    const tick = () => {
+      this.checkSleepWhenDone({ checkExternalBusy, triggerSleep }).catch(
+        (err) => {
+          this.sleepWhenDone.error = err.message;
+          this.emit("sleep:update", this.getSleepWhenDone());
+        },
+      );
+    };
+    this.sleepTimer = setInterval(tick, intervalMs);
+    this.sleepTimer.unref?.();
+    tick();
+    return this.getSleepWhenDone();
   }
 
   settleRun(runId, { settled = true } = {}) {

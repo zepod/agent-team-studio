@@ -13,6 +13,7 @@ let cfg,
   guard,
   criteriaSync,
   teamAlignment,
+  sleepState = { armed: false, status: "idle", busyReason: null },
   selection = "thread",
   navLayer = "detail",
   seq = 0,
@@ -144,6 +145,17 @@ function select(key) {
   $("#inspector").scrollTop = 0;
   if (innerWidth <= 850) $("#inspector").scrollIntoView();
 }
+async function toggleSleepWhenDone() {
+  const next = !sleepState?.armed;
+  const res = await api("sleep-when-done", { armed: next });
+  sleepState = res.sleepWhenDone || { armed: next };
+  notice(
+    sleepState.armed
+      ? "Sleep when done armed — this PC will sleep once all team work finishes."
+      : "Sleep when done cancelled.",
+  );
+  render();
+}
 function render() {
   actions = [];
   const waiting = r.status === "waiting_human" && !r.paused;
@@ -162,6 +174,12 @@ function render() {
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
  ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
  ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
+ ${btn(
+   sleepState?.armed ? "☾ Sleep armed" : "☾ Sleep when done",
+   toggleSleepWhenDone,
+   sleepState?.armed ? "warn" : "",
+   `title="${esc(sleepState?.armed ? sleepState.busyReason || "Will sleep this PC once all team work finishes (click to cancel)" : "Put this local PC to sleep once all active team work finishes")}"`,
+ )}
  ${btn("+ Explore idea", think)}
  ${btn("+ New run", newRun, "primary")}`;
   $("#runs").onchange = (e) => {
@@ -919,12 +937,19 @@ for (const split of document.querySelectorAll(".split")) {
 }
 try {
   cfg = await api("config");
+  sleepState = cfg.sleepWhenDone || sleepState;
   await load(localStorage.getItem("studio.run"));
   const events = new EventSource("/api/events");
   let reload;
   events.addEventListener("run:update", () => {
     clearTimeout(reload);
     reload = setTimeout(() => load().catch(report), 160);
+  });
+  events.addEventListener("sleep:update", (e) => {
+    try {
+      sleepState = JSON.parse(e.data);
+      render();
+    } catch {}
   });
   events.onopen = () => load().catch(report);
   events.onerror = () => notice("Reconnecting to Studio…");

@@ -498,3 +498,41 @@ test("settling a goal preserves it for analysis/reopening and steer reports incr
   assert.equal(reopened.settled, false);
   assert.equal(reopened.settledAt, null);
 });
+
+test("sleepWhenDone waits while team work is active and triggers once after idle confirmation", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-sleep-guard",
+    title: "Active work",
+    goal: "Finish before sleep",
+    status: "running",
+    paused: false,
+  });
+
+  let sleepCalls = 0;
+  let externalBusy = "1 T3 thread still active";
+  const opts = {
+    checkExternalBusy: async () => externalBusy,
+    triggerSleep: async () => {
+      sleepCalls += 1;
+    },
+  };
+
+  e.setSleepWhenDone({ armed: true, intervalMs: 60_000, ...opts });
+  await e.checkSleepWhenDone(opts);
+  assert.equal(sleepCalls, 0);
+  assert.match(e.getSleepWhenDone().busyReason, /Studio run/);
+
+  e.settleRun(r.id, { settled: true });
+  await e.checkSleepWhenDone(opts);
+  assert.equal(sleepCalls, 0);
+  assert.equal(e.getSleepWhenDone().busyReason, "1 T3 thread still active");
+
+  externalBusy = null;
+  await e.checkSleepWhenDone(opts);
+  assert.equal(sleepCalls, 0, "Should require 2 consecutive quiet checks before sleeping");
+  await e.checkSleepWhenDone(opts);
+  assert.equal(sleepCalls, 1);
+  assert.equal(e.getSleepWhenDone().armed, false);
+  assert.equal(e.getSleepWhenDone().status, "triggered");
+});

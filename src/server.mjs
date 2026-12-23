@@ -104,6 +104,7 @@ export function createServer({
 
   engine.on("run:update", (summary) => broadcast("run:update", summary));
   engine.on("event", (ev) => broadcast("event", ev));
+  engine.on("sleep:update", (st) => broadcast("sleep:update", st));
 
   let watchTimer = null;
   const watcher = fs.watch(runsDir, (_ev, filename) => {
@@ -196,12 +197,25 @@ export function createServer({
           defaultTemplate: defTpl.id,
           teamSpecsByTemplate,
           orchestrator: getOrchestratorStatus(),
+          sleepWhenDone: engine.getSleepWhenDone(),
           workspaceLock: engine.workspaceLock.status(),
         });
       }
 
       if (req.method === "GET" && pathname === "/api/runs") {
         return sendJson(res, 200, { runs: engine.listRuns() });
+      }
+
+      if (req.method === "GET" && pathname === "/api/sleep-when-done") {
+        return sendJson(res, 200, { sleepWhenDone: engine.getSleepWhenDone() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/sleep-when-done") {
+        const body = await readBody(req);
+        return sendJson(res, 200, {
+          ok: true,
+          sleepWhenDone: engine.setSleepWhenDone({ armed: Boolean(body.armed) }),
+        });
       }
 
       if (req.method === "POST" && pathname === "/api/webhook-queue/pop") {
