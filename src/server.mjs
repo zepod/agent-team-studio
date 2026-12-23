@@ -679,6 +679,12 @@ export function createServer({
           });
         }
 
+        if (req.method === "POST" && sub === "risk-session") {
+          const body = await readBody(req);
+          const out = await engine.spawnRiskSession(runId, body);
+          return sendJson(res, out.existing ? 200 : 201, { ok: true, ...out });
+        }
+
         if (req.method === "POST" && sub === "health-audit") {
           const body = await readBody(req);
           engine

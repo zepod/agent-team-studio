@@ -1537,6 +1537,123 @@ export class StudioEngine extends EventEmitter {
     return { run, thread: entry };
   }
 
+  async spawnRiskSession(
+    runId,
+    { riskId = null, criterionId = null } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+
+    let target = null;
+    let topic = "";
+    let contextNotes = "";
+
+    if (riskId) {
+      target = (run.risks || []).find((r) => r.id === riskId);
+      if (!target) throw new Error(`Risk not found: ${riskId}`);
+      if (target.solvingThread?.link) {
+        return { run, thread: target.solvingThread, existing: true };
+      }
+      topic = `Solve risk · ${target.title}`;
+      const historyLines = (target.history || [])
+        .slice(-5)
+        .map((h) => `- [${h.status}] ${h.note}`)
+        .join("\n");
+      contextNotes = [
+        `DEDICATED PROBLEM-SOLVING SESSION FOR STUDIO RISK (${target.id})`,
+        `Risk: ${target.title}`,
+        `Severity: ${target.severity} | Status: ${target.status} | Owner: ${target.owner}`,
+        target.detail ? `Details & evidence: ${target.detail}` : "",
+        historyLines ? `Recent history:\n${historyLines}` : "",
+        `Goal: Diagnose the root cause and design tradeoff with the user, decide the clean solution, and update Studio (studio_update_risk / studio_update_criteria / studio_update_backlog) once decided.`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    } else if (criterionId) {
+      target = (run.traceability || []).find((t) => t.id === criterionId);
+      if (!target) throw new Error(`Criterion not found: ${criterionId}`);
+      if (target.solvingThread?.link) {
+        return { run, thread: target.solvingThread, existing: true };
+      }
+      topic = `Solve risk · ${target.title}`;
+      contextNotes = [
+        `DEDICATED PROBLEM-SOLVING SESSION FOR AT-RISK CRITERION (${target.id})`,
+        `Criterion (${target.tier || "milestone"}): ${target.title}`,
+        target.riskReason ? `Why it needs user input: ${target.riskReason}` : "",
+        target.rule ? `Rule: ${target.rule}` : "",
+        target.check ? `Success check: ${target.check}` : "",
+        `Goal: Walk through the tradeoff with the user, decide the clean path forward, and update Studio (studio_update_criteria / studio_update_risk) once decided.`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    } else {
+      throw new Error("riskId or criterionId is required.");
+    }
+
+    const template = this.getTemplateForRun(run);
+    let launched;
+    const bridgeReady = getOrchestratorStatus(this.env).available;
+    const webhookUrl =
+      this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
+
+    if (run.mode === "live" && bridgeReady) {
+      launched = await launchThinkingThread({
+        config: this.config,
+        template,
+        run,
+        topic,
+        contextNotes,
+        env: this.env,
+      });
+    } else if (run.mode === "live" && webhookUrl) {
+      await this.postToStudioWebhook({
+        action: "spawn_thinking",
+        runId: run.id,
+        templateId: template.id,
+        topic,
+        contextNotes,
+      });
+      launched = {
+        threadId: `pending-risk-${crypto.randomUUID().slice(0, 6)}`,
+        link: null,
+        title: topic.slice(0, 56),
+        topic,
+        model: "Webhook (launching…)",
+      };
+    } else {
+      const fakeId = `preview-risk-${crypto.randomUUID().slice(0, 6)}`;
+      launched = {
+        threadId: fakeId,
+        link: null,
+        title: topic.slice(0, 56),
+        topic,
+        model: "Preview Problem Solver",
+      };
+    }
+
+    const entry = {
+      threadId: launched.threadId,
+      link: launched.link,
+      title: launched.title,
+      topic: launched.topic,
+      model: launched.model,
+      status: "running",
+      createdAt: new Date().toISOString(),
+    };
+
+    target.solvingThread = entry;
+    run.thinkingThreads = run.thinkingThreads || [];
+    run.thinkingThreads.unshift(entry);
+    run.activeEdge = "director->thinking";
+    this.recordEvent(
+      run,
+      "risk_session_spawned",
+      `Opened T3 problem-solving session for "${target.title}"`,
+    );
+    this.saveRun(run);
+    return { run, thread: entry, existing: false };
+  }
+
   async handToConsolidator(
     runId,
     {

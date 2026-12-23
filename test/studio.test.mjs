@@ -557,6 +557,26 @@ test("criteria riskReason and linkedRiskIds persist via linkDesignThread and upd
   assert.deepEqual(c.linkedRiskIds, [r.risks[0].id]);
 });
 
+test("spawnRiskSession creates and persists dedicated solving session for risks and criteria", async (t) => {
+  const { engine: e, options } = setup(t);
+  const r = e.createDemoRun();
+  const risk = r.risks[0];
+
+  const first = await e.spawnRiskSession(r.id, { riskId: risk.id });
+  assert.equal(first.existing, false);
+  assert.ok(first.thread.threadId);
+  assert.match(first.thread.topic, /Solve risk/);
+
+  const saved = new StudioEngine(options).getRun(r.id);
+  assert.equal(saved.risks[0].solvingThread.threadId, first.thread.threadId);
+
+  // If a link is present, repeat call reuses the existing session without spawning a duplicate
+  r.risks[0].solvingThread.link = "[Solve](t3-thread://v2/env/t-solve-1)";
+  const second = await e.spawnRiskSession(r.id, { riskId: risk.id });
+  assert.equal(second.existing, true);
+  assert.equal(second.thread.link, "[Solve](t3-thread://v2/env/t-solve-1)");
+});
+
 test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer auth", async (t) => {
   const { options } = setup(t);
   const { server } = createServer({

@@ -687,9 +687,15 @@ function inspect() {
                   `<p class="small">${time(h.at)} · ${esc(h.status)}<br>${esc(h.note)}</p>`,
               )
               .join("") +
-            (x.linkedTaskId
-              ? pick("View linked task", "task:" + x.linkedTaskId)
-              : btn("Create mitigation task", () => mitigate(x))),
+            `<div class="row" style="margin-top:8px">${
+              x.solvingThread?.link
+                ? `<a href="${esc(toT3Href(x.solvingThread.link))}" rel="noreferrer" target="_blank" class="primary">Open solving session in T3 ↗</a>`
+                : btn("Solve in T3 ↗", () => solveInT3({ riskId: x.id }), "primary")
+            }${
+              x.linkedTaskId
+                ? pick("View linked task", "task:" + x.linkedTaskId)
+                : btn("Create mitigation task", () => mitigate(x))
+            }</div>`,
         )
         .join("")
     );
@@ -722,7 +728,11 @@ function inspect() {
                   )
                   .join("")}`
               : ""
-          }${openRisks.length ? `<div style="margin-top:10px">${pick(`Open risk register (${openRisks.length})`, "risks")}</div>` : ""}</div>`
+          }<div class="row" style="margin-top:10px">${
+            c.solvingThread?.link
+              ? `<a href="${esc(toT3Href(c.solvingThread.link))}" rel="noreferrer" target="_blank" class="primary">Open solving session in T3 ↗</a>`
+              : btn("Solve in T3 ↗", () => solveInT3({ criterionId: c.id }), "primary")
+          }${openRisks.length ? pick(`Open risk register (${openRisks.length})`, "risks") : ""}</div></div>`
         : "";
     return (
       heading(c.title) +
@@ -965,6 +975,19 @@ function think() {
       }
     },
   );
+}
+async function solveInT3(payload) {
+  const id = r.id;
+  notice("Opening dedicated problem-solving session in T3 Code…");
+  const res = await api("runs/" + encodeURIComponent(id) + "/risk-session", payload);
+  await load(id);
+  const href = toT3Href(res.thread?.link);
+  if (href) {
+    window.location.href = href;
+    notice("Opened solving session in T3 Code.");
+  } else {
+    notice("Solving session created (check T3 Code).");
+  }
 }
 async function mitigate(x) {
   const id = crypto.randomUUID();
