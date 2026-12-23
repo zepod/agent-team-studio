@@ -13,6 +13,7 @@ let cfg,
   guard,
   criteriaSync,
   teamAlignment,
+  userAction = null,
   sleepState = { armed: false, status: "idle", busyReason: null },
   remoteState = { enabled: false, status: "stopped", publicUrl: null, magicUrl: null },
   selection = "thread",
@@ -121,6 +122,7 @@ async function load(id = r?.id) {
   guard = data.stopGuard;
   criteriaSync = data.criteriaSync || null;
   teamAlignment = data.teamAlignment || null;
+  userAction = data.userAction || null;
   localStorage.setItem("studio.run", id);
   tpl = cfg.templates[r.templateId] || cfg.templates[cfg.defaultTemplate];
   spec =
@@ -227,6 +229,10 @@ function openRemoteModal() {
 function render() {
   actions = [];
   const waiting = r.status === "waiting_human" && !r.paused;
+  const needsUser = Boolean(userAction?.required);
+  document.title = needsUser
+    ? `⚠ Action needed · ${r.title} · Agent Team Studio`
+    : `${r.title} · Agent Team Studio`;
   const risks = r.risks.filter((x) => x.status !== "resolved");
   const activeGoals = list.filter((x) => !x.settled);
   const settledGoals = list.filter((x) => x.settled);
@@ -242,7 +248,7 @@ function render() {
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
  ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
  ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
- ${waiting ? pick("Review now", "gate", "primary") : ""}
+ ${needsUser ? (userAction.ctaTarget === "resume" ? btn("⚠ " + esc(userAction.ctaLabel), () => post("resume"), "primary") : pick("⚠ " + esc(userAction.ctaLabel), userAction.ctaTarget, "primary")) : ""}
  ${btn(
    sleepState?.armed ? "☾ Sleep armed" : "☾ Sleep when done",
    toggleSleepWhenDone,
@@ -359,8 +365,20 @@ function render() {
       "missing_goal_criteria",
     ].includes(i.code),
   );
+  const userActionHero = needsUser
+    ? `<section class="user-action-hero" role="status" aria-live="assertive"><div class="user-action-top"><span class="user-action-eyebrow"><span class="beacon-dot" aria-hidden="true"></span>Waiting for you</span><small>${esc(r.title)}</small></div><h2>${esc(userAction.headline)}</h2><p>${esc(userAction.detail)}</p><div class="row">${
+        userAction.ctaTarget === "resume"
+          ? btn(esc(userAction.ctaLabel), () => post("resume"), "primary")
+          : pick(esc(userAction.ctaLabel), userAction.ctaTarget, "primary")
+      }${
+        userAction.criterionId
+          ? btn("Solve in T3 ↗", () => solveInT3({ criterionId: userAction.criterionId }))
+          : ""
+      }${r.paused ? btn("Resume team", () => post("resume")) : ""}</div></section>`
+    : "";
   $("#stage").innerHTML =
-    (r.paused
+    userActionHero +
+    (r.paused && !needsUser
       ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
       : "") +
     (criteriaIssues.length
@@ -371,7 +389,7 @@ function render() {
       : "") +
     heading(
       "Team",
-      `<div class="row">${stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
+      `<div class="row">${needsUser ? '<small class="dot warn">waiting for you</small>' : stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
     ) +
     renderTeamMap() +
     heading("Roadmap") +

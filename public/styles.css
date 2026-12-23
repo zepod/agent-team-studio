@@ -278,6 +278,51 @@ hr {
   border-top: 1px solid var(--line);
   margin: 20px 0;
 }
+.user-action-hero {
+  margin: 0 0 20px;
+  padding: 18px 20px;
+  border-radius: 13px;
+  border: 1.5px solid rgba(247, 189, 120, 0.72);
+  background: linear-gradient(120deg, rgba(247, 189, 120, 0.16), rgba(255, 151, 153, 0.08) 60%, rgba(21, 25, 31, 0.92));
+  box-shadow: 0 8px 28px rgba(247, 189, 120, 0.14);
+}
+.user-action-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.user-action-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.1px;
+  color: var(--amber);
+}
+.beacon-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 5px rgba(247, 189, 120, 0.25);
+  animation: pulse 1.5s infinite;
+  display: inline-block;
+}
+.user-action-hero h2 {
+  font-size: 20px;
+  line-height: 1.3;
+  color: #fff5e6;
+  margin: 0 0 8px;
+}
+.user-action-hero p {
+  color: #e9dfd0;
+  margin: 0 0 14px;
+  max-width: 72ch;
+}
 .board {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -601,7 +646,52 @@ main {
   container-type: inline-size;
 }
 @container (max-width:680px) {
-  .board {
+  .user-action-hero {
+  margin: 0 0 20px;
+  padding: 18px 20px;
+  border-radius: 13px;
+  border: 1.5px solid rgba(247, 189, 120, 0.72);
+  background: linear-gradient(120deg, rgba(247, 189, 120, 0.16), rgba(255, 151, 153, 0.08) 60%, rgba(21, 25, 31, 0.92));
+  box-shadow: 0 8px 28px rgba(247, 189, 120, 0.14);
+}
+.user-action-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.user-action-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.1px;
+  color: var(--amber);
+}
+.beacon-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 5px rgba(247, 189, 120, 0.25);
+  animation: pulse 1.5s infinite;
+  display: inline-block;
+}
+.user-action-hero h2 {
+  font-size: 20px;
+  line-height: 1.3;
+  color: #fff5e6;
+  margin: 0 0 8px;
+}
+.user-action-hero p {
+  color: #e9dfd0;
+  margin: 0 0 14px;
+  max-width: 72ch;
+}
+.board {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .map {

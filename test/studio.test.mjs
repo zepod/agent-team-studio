@@ -577,6 +577,38 @@ test("spawnRiskSession creates and persists dedicated solving session for risks 
   assert.equal(second.thread.link, "[Solve](t3-thread://v2/env/t-solve-1)");
 });
 
+test("getUserActionState surfaces clear user-expected status when team stops for human input", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.createDemoRun();
+  assert.equal(e.getUserActionState(r).required, false);
+
+  // 1. Waiting at human review gate
+  await e.freezeForReview(r.id, { reason: "Ready for Albert playtest." });
+  const gateState = e.getUserActionState(r);
+  assert.equal(gateState.required, true);
+  assert.equal(gateState.kind, "gate_review");
+  assert.match(gateState.headline, /Team stopped/i);
+  assert.equal(gateState.ctaTarget, "gate");
+
+  // 2. Paused with an at-risk criterion needing user decision
+  r.status = "paused";
+  r.paused = true;
+  r.stopReason = null;
+  r.pausedReason = "Waiting for user decision on windbreak shade.";
+  e.linkDesignThread(r.id, {
+    tier: "goal",
+    title: "Windbreak protection",
+    rule: "Belt helps leeward trees.",
+    check: "Survival improves.",
+    status: "risk",
+    riskReason: "Belt shade outweighs shelter; needs design decision.",
+  });
+  const riskState = e.getUserActionState(r);
+  assert.equal(riskState.required, true);
+  assert.equal(riskState.kind, "risk_decision");
+  assert.match(riskState.detail, /Belt shade outweighs shelter/);
+});
+
 test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer auth", async (t) => {
   const { options } = setup(t);
   const { server } = createServer({

@@ -522,6 +522,7 @@ export function createServer({
             run,
             criteriaSync: engine.checkCriteriaSync(run),
             teamAlignment: engine.validateTeamAlignment(run),
+            userAction: engine.getUserActionState(run),
             stopGuard: engine.getStopGuardMetrics(run),
             workspaceLock: engine.workspaceLock.status(),
           });

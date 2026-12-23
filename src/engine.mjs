@@ -3197,6 +3197,87 @@ export class StudioEngine extends EventEmitter {
     return { deleted: true, id: runId };
   }
 
+  getUserActionState(run) {
+    if (!run || run.settled || run.status === "completed") {
+      return { required: false, kind: null, headline: null, detail: null, ctaLabel: null, ctaTarget: null };
+    }
+    const tpl = this.getTemplateForRun(run);
+    const reviewLabel = tpl?.humanReviewLabel || "Review";
+
+    if (run.status === "waiting_human" && !run.paused) {
+      const isDesign = run.currentNode === "gate_design";
+      return {
+        required: true,
+        kind: isDesign ? "gate_design" : "gate_review",
+        headline: isDesign
+          ? "Team stopped — Waiting for your sign-off on the brief"
+          : `Team stopped — Waiting for your ${reviewLabel.toLowerCase()}`,
+        detail: isDesign
+          ? run.context?.contract?.goal ||
+            "Review the milestone scope and pre-registered checks, then approve or request revisions so the team can proceed."
+          : run.context?.deliveryResult?.reviewInstructions ||
+            run.stopReason?.detail ||
+            "Candidate work is ready. Review/playtest and either accept or send feedback for the next cycle.",
+        ctaLabel: isDesign ? "Review & approve brief" : `Open ${reviewLabel.toLowerCase()} gate`,
+        ctaTarget: "gate",
+      };
+    }
+
+    if (run.paused && run.stopReason) {
+      return {
+        required: true,
+        kind: "stop_guard",
+        headline: `Team stopped — ${run.stopReason.title || "Waiting for your alignment"}`,
+        detail:
+          run.stopReason.detail ||
+          "The team hit a deliberate stop condition and will not continue until you review, extend limits, or redirect.",
+        ctaLabel: "Review limits & resume",
+        ctaTarget: "guard",
+      };
+    }
+
+    const atRiskCriteria = (run.traceability || [])
+      .map((c, index) => ({ c, index }))
+      .filter(({ c }) => c.status === "risk");
+    if ((run.paused || run.status === "waiting_user") && atRiskCriteria.length) {
+      const first = atRiskCriteria[0];
+      return {
+        required: true,
+        kind: "risk_decision",
+        headline: `Team stopped — Waiting for your decision (${atRiskCriteria.length} item${atRiskCriteria.length === 1 ? "" : "s"} at risk)`,
+        detail:
+          first.c.riskReason ||
+          run.pausedReason ||
+          `${first.c.title} requires your input before the team can continue cleanly.`,
+        ctaLabel: "Inspect decision needed",
+        ctaTarget: "criterion:" + first.index,
+        criterionId: first.c.id,
+      };
+    }
+
+    if (run.status === "waiting_user" || (run.paused && run.pausedReason)) {
+      const looksLikeUserWait =
+        run.status === "waiting_user" ||
+        /user|albert|decision|playtest|review|approval|align|input|choice/i.test(
+          String(run.pausedReason || ""),
+        );
+      if (looksLikeUserWait) {
+        return {
+          required: true,
+          kind: "waiting_user",
+          headline: "Team stopped — Waiting for your input",
+          detail:
+            run.pausedReason ||
+            "The team paused because something is expected from you before continuing.",
+          ctaLabel: "Resume team",
+          ctaTarget: "resume",
+        };
+      }
+    }
+
+    return { required: false, kind: null, headline: null, detail: null, ctaLabel: null, ctaTarget: null };
+  }
+
   summarizeRun(run) {
     return {
       id: run.id,
@@ -3248,6 +3329,7 @@ export class StudioEngine extends EventEmitter {
       settledAt: run.settledAt || null,
       stopReason: run.stopReason || null,
       stopGuard: this.getStopGuardMetrics(run),
+      userAction: this.getUserActionState(run),
       latestReport: (run.directorReports || [])[0] || null,
       reportsCount: (run.directorReports || []).length,
       controlThreadLink: run.context?.controlThreadLink || null,
