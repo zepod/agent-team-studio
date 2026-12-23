@@ -94,6 +94,7 @@ function formatBoardSnapshot(run) {
     `- The top-level Director always posts short, plain-language reports in its main thread (the primary conversation with the user) and mirrors them via \`studio_report\` so Studio's rightbar stays in sync.`,
     `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
     `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
+    `- Mark a success criterion \`status: "risk"\` ONLY when there is high confidence that without the user's intervention the team may not solve it or may solve it poorly given context—and always supply \`riskReason\` explaining the exact decision or tradeoff needed (use \`testing\` for normal in-progress work).`,
   ].join("\n");
 }
 

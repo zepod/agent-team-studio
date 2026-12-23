@@ -242,10 +242,16 @@ const TOOLS = [
         rule: { type: "string" },
         check: { type: "string" },
         tier: { type: "string", enum: ["goal", "milestone"] },
-        status: { type: "string", enum: ["proven", "testing", "open", "risk"] },
+        status: {
+          type: "string",
+          enum: ["proven", "testing", "open", "risk"],
+          description:
+            "Use 'risk' ONLY when there is high confidence that without user intervention the team may not solve it or may solve it poorly given context. Otherwise use 'testing' or 'open'.",
+        },
         riskReason: {
           type: "string",
-          description: "Why this criterion is at risk (shown prominently when status='risk').",
+          description:
+            "Required by AI when status='risk': explain what decision, tradeoff, or intervention is needed from the user.",
         },
         linkedRiskIds: {
           type: "array",
@@ -287,10 +293,13 @@ const TOOLS = [
               status: {
                 type: "string",
                 enum: ["proven", "testing", "open", "risk"],
+                description:
+                  "Use 'risk' ONLY when there is high confidence that without user intervention the team may not solve it or may solve it poorly given context.",
               },
               riskReason: {
                 type: "string",
-                description: "Why this criterion is at risk (shown prominently when status='risk').",
+                description:
+                  "Required by AI when status='risk': explain what decision, tradeoff, or intervention is needed from the user.",
               },
               linkedRiskIds: {
                 type: "array",

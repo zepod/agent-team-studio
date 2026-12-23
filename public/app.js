@@ -678,21 +678,9 @@ function inspect() {
           `${rk.title} ${rk.detail}`.toLowerCase().includes(w),
         ),
     );
-    const editRiskReason = () =>
-      ask(
-        "Why is this criterion at risk?",
-        `<label>Risk summary / evidence<textarea name="riskReason" required placeholder="What is failing or uncertain, and what evidence shows it?">${esc(c.riskReason || "")}</textarea></label>`,
-        (d) =>
-          post("link-thread", {
-            ...c,
-            tier,
-            status: "risk",
-            riskReason: d.riskReason,
-          }),
-      );
     const riskBox =
       c.status === "risk" || c.riskReason
-        ? `<div class="warn" style="margin:12px 0;padding:12px;border:1px solid #ff979966;border-radius:9px;background:rgba(255,151,153,0.08)"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b class="failed">⚠ At risk</b>${btn(c.riskReason ? "Edit reason" : "+ Add reason", editRiskReason, "flat")}</div><p style="margin:0;color:#f3e1e1">${c.riskReason ? esc(c.riskReason) : "No specific risk reason recorded yet. Click <b>+ Add reason</b> or inspect the related open risks below."}</p>${
+        ? `<div class="warn" style="margin:12px 0;padding:12px;border:1px solid #ff979966;border-radius:9px;background:rgba(255,151,153,0.08)"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b class="failed">⚠ Needs your input</b></div><p style="margin:0;color:#f3e1e1">${c.riskReason ? esc(c.riskReason) : "Flagged at risk without an AI explanation yet. Check related open risks below."}</p>${
             matchedRisks.length
               ? `<hr style="margin:10px 0"><small>Related open risks (${matchedRisks.length})</small>${matchedRisks
                   .map(
@@ -716,10 +704,7 @@ function inspect() {
       choices(
         { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
         c.status,
-        (status) =>
-          status === "risk" && !c.riskReason
-            ? editRiskReason()
-            : post("link-thread", { ...c, tier, status }),
+        (status) => post("link-thread", { ...c, tier, status }),
       ) +
       "<hr>" +
       link(c.link)
