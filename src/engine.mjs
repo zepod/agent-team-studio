@@ -534,16 +534,33 @@ export class StudioEngine extends EventEmitter {
   normalizeTeamDefinition(def = null) {
     const raw = def && typeof def === "object" ? def : {};
     const coordinationMode =
-      raw.coordinationMode === "scheduled" ? "scheduled" : "event-driven";
+      raw.coordinationMode === "event-driven"
+        ? "event-driven"
+        : "continuous-coaching";
+    const leadershipCheckInMinutes =
+      raw.leadershipCheckInMinutes !== undefined &&
+      raw.leadershipCheckInMinutes !== null
+        ? Math.max(0, Number(raw.leadershipCheckInMinutes) || 0)
+        : coordinationMode === "continuous-coaching"
+          ? 5
+          : 0;
+    const requireLeadershipSchedule =
+      typeof raw.requireLeadershipSchedule === "boolean"
+        ? raw.requireLeadershipSchedule
+        : coordinationMode === "continuous-coaching" &&
+          leadershipCheckInMinutes > 0;
     const allowPollingSchedules =
       typeof raw.allowPollingSchedules === "boolean"
         ? raw.allowPollingSchedules
-        : coordinationMode === "scheduled";
+        : coordinationMode === "continuous-coaching" ||
+          requireLeadershipSchedule;
     const requiredRoles = Array.isArray(raw.requiredRoles)
       ? [...new Set(raw.requiredRoles.map((r) => String(r).trim()).filter(Boolean))]
       : ["director", "worker"];
     return {
       coordinationMode,
+      leadershipCheckInMinutes,
+      requireLeadershipSchedule,
       singleWriter: raw.singleWriter !== false,
       allowPollingSchedules,
       requireTaskCriteria: raw.requireTaskCriteria !== false,
@@ -734,7 +751,7 @@ export class StudioEngine extends EventEmitter {
       }
     }
 
-    if (isRunning && !definition.allowPollingSchedules) {
+    if (isRunning && (definition.requireLeadershipSchedule || !definition.allowPollingSchedules)) {
       const activeScheduleIds = [
         ...new Set(
           [
@@ -745,7 +762,18 @@ export class StudioEngine extends EventEmitter {
           ].filter(Boolean),
         ),
       ];
-      if (activeScheduleIds.length) {
+      if (
+        definition.requireLeadershipSchedule &&
+        (run.mode === "live" || nonRetired.length > 0) &&
+        !activeScheduleIds.length
+      ) {
+        issues.push({
+          code: "missing_leadership_schedule",
+          severity: "high",
+          message: `Continuous leadership coaching (${definition.leadershipCheckInMinutes || 5} min) is required, but no check-in schedule is bound to the team.`,
+        });
+      }
+      if (!definition.allowPollingSchedules && activeScheduleIds.length) {
         issues.push({
           code: "unexpected_polling_schedule",
           severity: "medium",

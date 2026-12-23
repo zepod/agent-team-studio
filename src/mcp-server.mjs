@@ -341,7 +341,12 @@ const TOOLS = [
         teamDefinition: {
           type: "object",
           properties: {
-            coordinationMode: { type: "string", enum: ["event-driven", "scheduled"] },
+            coordinationMode: {
+              type: "string",
+              enum: ["continuous-coaching", "event-driven"],
+            },
+            leadershipCheckInMinutes: { type: "integer", minimum: 0 },
+            requireLeadershipSchedule: { type: "boolean" },
             singleWriter: { type: "boolean" },
             allowPollingSchedules: { type: "boolean" },
             requireTaskCriteria: { type: "boolean" },

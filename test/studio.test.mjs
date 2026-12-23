@@ -354,8 +354,9 @@ test("criteria tiers, director desync, and source-doc drift are detected and cle
     goal: "Old goal",
     status: "running",
     paused: false,
+    boundScheduleIds: ["sched-coach-5m"],
     teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", scheduleIds: ["sched-coach-5m"], status: "active" },
       { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
     ],
     traceability: [
@@ -426,4 +427,46 @@ test("criteria tiers, director desync, and source-doc drift are detected and cle
   });
   assert.equal(resynced.criteriaSync.driftedDocs.length, 0);
   assert.equal(resynced.alignment.aligned, true);
+});
+
+test("default teamDefinition requires 5-minute continuous leadership coaching schedule", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-default-coaching",
+    title: "Continuous coaching default",
+    goal: "Leadership helps worker every 5 minutes",
+    status: "running",
+    paused: false,
+    teamMembers: [
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+    ],
+    backlog: [
+      { id: "t1", title: "Active task", bucket: "active", acceptanceCriteria: ["Pass check"] },
+    ],
+  });
+
+  assert.equal(r.teamDefinition.coordinationMode, "continuous-coaching");
+  assert.equal(r.teamDefinition.leadershipCheckInMinutes, 5);
+  assert.equal(r.teamDefinition.requireLeadershipSchedule, true);
+
+  const before = e.validateTeamAlignment(r);
+  assert.equal(before.aligned, false);
+  assert.ok(before.issues.some((i) => i.code === "missing_leadership_schedule"));
+
+  const reconciled = await e.reconcileTeam(r.id, {
+    teamMembers: [
+      {
+        id: "director",
+        role: "director",
+        label: "Director",
+        threadId: "t-dir",
+        scheduleIds: ["sched-5m-coach"],
+        status: "active",
+      },
+      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+    ],
+  });
+
+  assert.equal(reconciled.alignment.aligned, true);
 });

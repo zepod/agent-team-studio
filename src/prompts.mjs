@@ -88,7 +88,7 @@ function formatBoardSnapshot(run) {
       2,
     ),
     `BOARD DISCIPLINE:`,
-    `- Operate strictly according to \`teamDefinition\` (single-writer boundaries, event-driven coordination, every active team member represented as a T3 thread).`,
+    `- Operate strictly according to \`teamDefinition\` (continuous 5-minute leadership coaching by default, single-writer boundaries, every active team member represented as a T3 thread).`,
     `- Keep **goalCriteria** (broad, enduring outcome-oriented success criteria) distinct from **milestoneChecks** and per-task verification checks.`,
     `- Never let design docs, Studio criteria, and the Director drift out of sync: if \`criteriaSync.inSync\` is false or linked \`sourceDocs\` changed, reconcile them and call \`studio_ack_criteria\` (or \`studio_update_criteria\`).`,
     `- The top-level Director always posts short, plain-language reports in its main thread (the primary conversation with the user) and mirrors them via \`studio_report\` so Studio's rightbar stays in sync.`,
