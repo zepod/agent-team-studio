@@ -23,11 +23,25 @@ function formatBoardSnapshot(run) {
         evidence: c.evidence || "",
       })),
     }));
-  const criteriaMatrix = (run.traceability || []).map((t) => ({
+  const allCriteria = (run.traceability || []).map((t) => ({
+    tier: t.tier === "goal" ? "goal" : "milestone",
     title: t.title,
     status: t.status,
-    check: t.check,
+    rule: t.rule || "",
+    check: t.check || "",
   }));
+  const goalCriteria = allCriteria.filter((t) => t.tier === "goal");
+  const milestoneChecks = allCriteria.filter((t) => t.tier !== "goal");
+  const criteriaSync = run.criteriaSync
+    ? {
+        version: run.criteriaSync.version || 0,
+        directorAckVersion: run.criteriaSync.directorAckVersion || 0,
+        inSync:
+          (run.criteriaSync.directorAckVersion || 0) >=
+          (run.criteriaSync.version || 0),
+        sourceDocs: (run.criteriaSync.sourceDocs || []).map((d) => d.path),
+      }
+    : null;
   const openRisks = (run.risks || [])
     .filter((r) => r.status !== "resolved")
     .map((r) => ({
@@ -49,24 +63,34 @@ function formatBoardSnapshot(run) {
     }));
   if (
     !activeTasks.length &&
-    !criteriaMatrix.length &&
+    !allCriteria.length &&
     !openRisks.length &&
     !teamDefinition
   ) {
     return run.id
-      ? `\nSTUDIO BOARD (runId: "${run.id}"):\n- Keep tasks, acceptance criteria, risks, and status current via Studio MCP tools (\`studio_update_backlog\`, \`studio_update_risk\`, \`studio_link_thread\`, \`studio_activity\`).`
+      ? `\nSTUDIO BOARD (runId: "${run.id}"):\n- Keep tasks, goal/milestone criteria, risks, and status current via Studio MCP tools (\`studio_update_criteria\`, \`studio_ack_criteria\`, \`studio_update_backlog\`, \`studio_update_risk\`, \`studio_link_thread\`, \`studio_activity\`).`
       : "";
   }
   return [
     ``,
     `STUDIO BOARD (runId: "${run.id}"):`,
     JSON.stringify(
-      { teamDefinition, activeMembers, activeTasks, criteriaMatrix, openRisks },
+      {
+        teamDefinition,
+        activeMembers,
+        criteriaSync,
+        goalCriteria,
+        milestoneChecks,
+        activeTasks,
+        openRisks,
+      },
       null,
       2,
     ),
     `BOARD DISCIPLINE:`,
     `- Operate strictly according to \`teamDefinition\` (single-writer boundaries, event-driven coordination, every active team member represented as a T3 thread).`,
+    `- Keep **goalCriteria** (broad, enduring outcome-oriented success criteria) distinct from **milestoneChecks** and per-task verification checks.`,
+    `- Never let design docs, Studio criteria, and the Director drift out of sync: if \`criteriaSync.inSync\` is false or linked \`sourceDocs\` changed, reconcile them and call \`studio_ack_criteria\` (or \`studio_update_criteria\`).`,
     `- The top-level Director always posts short, plain-language reports in its main thread (the primary conversation with the user) and mirrors them via \`studio_report\` so Studio's rightbar stays in sync.`,
     `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
     `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
@@ -116,7 +140,8 @@ export function buildContractPrompt({
     ``,
     `INSTRUCTIONS:`,
     `- Synthesize one authoritative, concise Milestone Contract BEFORE implementation starts.`,
-    `- Pre-register concrete checks (expected direction + matched control).`,
+    `- Put broad, enduring, outcome-oriented high-level success criteria in \`goalCriteria\` (what the system/experience must achieve, NOT code-level task checks).`,
+    `- Put concrete milestone verification probes (expected direction + matched control) in \`preRegisteredChecks\`.`,
     `- List any undecided trade-offs requiring human approval at the Sign-Off Gate.`,
     `- Return ONLY JSON matching the required outputSchema.`,
   ].join("\n");
@@ -264,11 +289,13 @@ export function buildHealthAuditorPrompt({ run, reason, config, template }) {
     headline: rep.headline,
     text: rep.text,
   }));
-  const criteria = (run.traceability || []).map((t) => ({
-    title: t.title,
-    status: t.status,
-    check: t.check,
-  }));
+  const goalCriteria = (run.traceability || [])
+    .filter((t) => t.tier === "goal")
+    .map((t) => ({ title: t.title, status: t.status, rule: t.rule, check: t.check }));
+  const milestoneChecks = (run.traceability || [])
+    .filter((t) => t.tier !== "goal")
+    .map((t) => ({ title: t.title, status: t.status, check: t.check }));
+  const criteriaSync = run.criteriaSync || null;
   const roadmap = (run.backlog || []).map((b) => ({
     bucket: b.bucket,
     title: b.title,
@@ -303,7 +330,9 @@ export function buildHealthAuditorPrompt({ run, reason, config, template }) {
         counters: run.counters,
         totalInterventions: (run.interventions || []).length,
         workerLatest,
-        criteria,
+        criteriaSync,
+        goalCriteria,
+        milestoneChecks,
         roadmap,
         activeRisks,
         recentDirectorReports: recentReports,

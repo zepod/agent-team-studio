@@ -432,6 +432,46 @@ export async function notifyConsolidatorThread({
   return { notified: true, threadId };
 }
 
+export async function notifyDirectorCriteriaSync({
+  threadId,
+  runId,
+  title,
+  version,
+  goal,
+  goalCriteria = [],
+  milestoneCriteria = [],
+  sourceDocs = [],
+  summary = "",
+  env = process.env,
+}) {
+  const lines = [
+    `Criteria updated on Studio board (**${title}**, \`runId: "${runId}"\`, **criteria v${version}**).`,
+    summary ? `Summary: ${summary}` : "",
+    goal ? `- **Goal:** ${goal}` : "",
+    sourceDocs.length
+      ? `- **Linked design docs:** ${sourceDocs.map((d) => `\`${d.path || d}\``).join(", ")}`
+      : "",
+    goalCriteria.length
+      ? [
+          `- **High-level goal success criteria (${goalCriteria.length}):**`,
+          ...goalCriteria.map((c) => `  - **${c.title}**: ${c.rule || c.check}`),
+        ].join("\n")
+      : "",
+    milestoneCriteria.length
+      ? `- **Milestone checks (${milestoneCriteria.length}):** ${milestoneCriteria.map((c) => c.title).join("; ")}`
+      : "",
+    ``,
+    `Please review these updated criteria against the linked design docs and call \`studio_ack_criteria\` with \`runId: "${runId}"\` and \`version: ${version}\` once aligned.`,
+  ].filter(Boolean);
+
+  await callOrchestratorMcp(
+    "t3_thread_send",
+    { threadId, message: lines.join("\n"), mode: "queue" },
+    env,
+  );
+  return { notified: true, threadId, version };
+}
+
 export async function openHumanGateThread({
   config,
   template,
@@ -556,6 +596,10 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
       output: {
         milestoneTitle: run.title,
         goal: run.goal + revNote,
+        goalCriteria: [
+          "Core system delivers believable, predictable user-facing outcomes across ordinary scenarios without fragile tuning.",
+          "User actions produce legitimate, recognizable local impact within a normal play/use horizon.",
+        ],
         invariants,
         outOfScope: [
           "Unrelated refactoring outside active milestone",

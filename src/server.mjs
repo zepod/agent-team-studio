@@ -260,6 +260,8 @@ export function createServer({
         if (req.method === "GET" && !sub) {
           return sendJson(res, 200, {
             run,
+            criteriaSync: engine.checkCriteriaSync(run),
+            teamAlignment: engine.validateTeamAlignment(run),
             stopGuard: engine.getStopGuardMetrics(run),
             workspaceLock: engine.workspaceLock.status(),
           });
@@ -372,6 +374,18 @@ export function createServer({
             ok: true,
             run: engine.linkDesignThread(runId, body),
           });
+        }
+
+        if (req.method === "POST" && sub === "criteria") {
+          const body = await readBody(req);
+          const out = await engine.updateCriteria(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "criteria-ack") {
+          const body = await readBody(req);
+          const out = engine.acknowledgeCriteria(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
         }
 
         if (req.method === "POST" && sub === "think") {

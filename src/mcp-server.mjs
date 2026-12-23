@@ -106,6 +106,7 @@ const TOOLS = [
         title: { type: "string" },
         rule: { type: "string" },
         check: { type: "string" },
+        tier: { type: "string", enum: ["goal", "milestone"] },
         status: { type: "string", enum: ["proven", "testing", "open", "risk"] },
         backlogTitle: { type: "string" },
         backlogBucket: {
@@ -229,7 +230,8 @@ const TOOLS = [
   },
   {
     name: "studio_link_thread",
-    description: "Link an exploration thread into the Criteria Matrix.",
+    description:
+      "Link an exploration thread or criterion into the Criteria Matrix (tier: 'goal' for enduring high-level outcomes, 'milestone' for task/build checks).",
     inputSchema: {
       type: "object",
       properties: {
@@ -239,9 +241,70 @@ const TOOLS = [
         title: { type: "string" },
         rule: { type: "string" },
         check: { type: "string" },
+        tier: { type: "string", enum: ["goal", "milestone"] },
         status: { type: "string", enum: ["proven", "testing", "open", "risk"] },
+        updatedBy: { type: "string" },
+        acknowledgeByDirector: { type: "boolean" },
       },
       required: ["title", "rule", "check"],
+    },
+  },
+  {
+    name: "studio_update_criteria",
+    description:
+      "Update high-level goal criteria ('goal') and/or milestone checks ('milestone') as a single source of truth, link repo design docs for drift detection, bump criteriaSync version, and optionally notify the Director.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        goal: { type: "string" },
+        replaceTier: { type: "string", enum: ["goal", "milestone", "all"] },
+        sourceDocs: {
+          type: "array",
+          description:
+            "Repo-relative design doc paths (e.g. 'Design/LivingWoodland.md') hashed to detect doc-vs-board criteria drift.",
+          items: { type: "string" },
+        },
+        criteria: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              tier: { type: "string", enum: ["goal", "milestone"] },
+              title: { type: "string" },
+              rule: { type: "string" },
+              check: { type: "string" },
+              status: {
+                type: "string",
+                enum: ["proven", "testing", "open", "risk"],
+              },
+              threadId: { type: "string" },
+              link: { type: "string" },
+            },
+            required: ["title"],
+          },
+        },
+        updatedBy: { type: "string" },
+        acknowledgeByDirector: { type: "boolean" },
+        notifyDirector: { type: "boolean" },
+        summary: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "studio_ack_criteria",
+    description:
+      "Acknowledge the latest Studio criteria version (e.g. by the Director after reviewing updated criteria or reconciled design docs) to clear criteria_director_desync / criteria_source_doc_drift.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        version: { type: "integer", minimum: 0 },
+        actor: { type: "string" },
+        note: { type: "string" },
+        refreshSourceDocs: { type: "boolean" },
+      },
     },
   },
   {
@@ -444,12 +507,25 @@ export async function handleToolCall(name, args = {}) {
       ? httpList.data.runs
       : createLocalEngine().listRuns();
     const targetId = args.runId || runs[0]?.id;
-    const detail = targetId
+    const localEngine = httpList.liveServer ? null : createLocalEngine();
+    const detailRes = targetId
       ? httpList.liveServer
         ? (await tryHttp("GET", `/api/runs/${encodeURIComponent(targetId)}`))
-            .data.run
-        : createLocalEngine().getRun(targetId)
+            .data
+        : (() => {
+            const run = localEngine.getRun(targetId);
+            return run
+              ? {
+                  run,
+                  criteriaSync: localEngine.checkCriteriaSync(run),
+                  teamAlignment: localEngine.validateTeamAlignment(run),
+                }
+              : null;
+          })()
       : null;
+    const detail = detailRes?.run || null;
+    const criteriaSync = detailRes?.criteriaSync || null;
+    const teamAlignment = detailRes?.teamAlignment || null;
     return {
       uiUrl: API_BASE,
       serverRunning: httpList.liveServer,
@@ -467,14 +543,34 @@ export async function handleToolCall(name, args = {}) {
             id: detail.id,
             templateId: detail.templateId,
             title: detail.title,
+            goal: detail.goal,
             status: detail.status,
             paused: detail.paused,
             latestReport: (detail.directorReports || [])[0] || null,
             reportsCount: (detail.directorReports || []).length,
             controlThreadLink: detail.context?.controlThreadLink || null,
+            goalCriteria: (detail.traceability || [])
+              .filter((t) => t.tier === "goal")
+              .map((t) => ({
+                id: t.id,
+                title: t.title,
+                status: t.status,
+                rule: t.rule,
+                check: t.check,
+              })),
+            milestoneCriteria: (detail.traceability || [])
+              .filter((t) => t.tier !== "goal")
+              .map((t) => ({
+                id: t.id,
+                title: t.title,
+                status: t.status,
+                rule: t.rule,
+                check: t.check,
+              })),
+            criteriaSync,
             teamDefinition: detail.teamDefinition || null,
             teamMembers: detail.teamMembers || [],
-            teamAlignment: detail.teamAlignment || null,
+            teamAlignment,
             boundScheduleIds: detail.options?.boundScheduleIds || [],
             currentNode: detail.currentNode,
             openRisks: (detail.risks || []).filter(
@@ -608,6 +704,14 @@ export async function handleToolCall(name, args = {}) {
     studio_link_thread: {
       path: "link-thread",
       fn: (e) => e.linkDesignThread(runId, args),
+    },
+    studio_update_criteria: {
+      path: "criteria",
+      fn: (e) => e.updateCriteria(runId, args),
+    },
+    studio_ack_criteria: {
+      path: "criteria-ack",
+      fn: (e) => e.acknowledgeCriteria(runId, args),
     },
     studio_pause: {
       path: "pause",

@@ -20,6 +20,7 @@ export const MILESTONE_CONTRACT_SCHEMA = {
   required: [
     "milestoneTitle",
     "goal",
+    "goalCriteria",
     "invariants",
     "outOfScope",
     "preRegisteredChecks",
@@ -28,6 +29,12 @@ export const MILESTONE_CONTRACT_SCHEMA = {
   properties: {
     milestoneTitle: { type: "string" },
     goal: { type: "string" },
+    goalCriteria: {
+      type: "array",
+      description:
+        "Broad, outcome-oriented high-level goal success criteria (enduring product/system outcomes, distinct from per-milestone or per-task verification checks).",
+      items: { type: "string" },
+    },
     invariants: { type: "array", items: { type: "string" } },
     outOfScope: { type: "array", items: { type: "string" } },
     preRegisteredChecks: {

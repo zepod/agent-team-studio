@@ -28,6 +28,7 @@ import {
   fetchDirectorThreadMessages,
   launchThinkingThread,
   notifyConsolidatorThread,
+  notifyDirectorCriteriaSync,
 } from "./orchestrator-adapter.mjs";
 import {
   WorkspaceLock,
@@ -299,7 +300,8 @@ export class StudioEngine extends EventEmitter {
             }
           : null,
       })),
-      traceability: (seed.traceability || []).map((t) => ({
+      traceability: (seed.traceability || []).map((t, idx) => ({
+        tier: t.tier || (idx === 0 ? "goal" : "milestone"),
         ...t,
         updatedAt: now,
       })),
@@ -545,8 +547,130 @@ export class StudioEngine extends EventEmitter {
       singleWriter: raw.singleWriter !== false,
       allowPollingSchedules,
       requireTaskCriteria: raw.requireTaskCriteria !== false,
+      requireGoalCriteria: raw.requireGoalCriteria !== false,
+      requireCriteriaSync: raw.requireCriteriaSync !== false,
       requireMemberThreads: raw.requireMemberThreads !== false,
       requiredRoles,
+    };
+  }
+
+  computeDocHash(relPath) {
+    const clean = String(relPath || "").trim();
+    if (!clean) return { exists: false, hash: null, resolvedPath: null };
+    const repoRoot = path.resolve(this.config.repoPath || process.cwd());
+    const resolved = path.resolve(repoRoot, clean);
+    const normalizedRoot = repoRoot.toLowerCase();
+    const normalizedResolved = resolved.toLowerCase();
+    if (
+      normalizedResolved !== normalizedRoot &&
+      !normalizedResolved.startsWith(normalizedRoot + path.sep)
+    ) {
+      return { exists: false, hash: null, resolvedPath: null };
+    }
+    try {
+      if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+        return { exists: false, hash: null, resolvedPath: resolved };
+      }
+      const hash = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(resolved))
+        .digest("hex");
+      return { exists: true, hash, resolvedPath: resolved };
+    } catch {
+      return { exists: false, hash: null, resolvedPath: resolved };
+    }
+  }
+
+  ensureCriteriaSyncState(run) {
+    if (!Array.isArray(run.traceability)) run.traceability = [];
+    for (const item of run.traceability) {
+      if (!item || typeof item !== "object") continue;
+      item.tier = item.tier === "goal" ? "goal" : "milestone";
+    }
+    if (!run.criteriaSync || typeof run.criteriaSync !== "object") {
+      const initialVersion =
+        run.traceability.length || run.goal || run.context?.contract ? 1 : 0;
+      const ts = run.updatedAt || run.createdAt || new Date().toISOString();
+      run.criteriaSync = {
+        version: initialVersion,
+        updatedAt: ts,
+        updatedBy: "initial",
+        directorAckVersion: initialVersion,
+        directorAckAt: ts,
+        sourceDocs: [],
+      };
+    } else {
+      run.criteriaSync.version = Number(run.criteriaSync.version || 0);
+      run.criteriaSync.directorAckVersion = Number(
+        run.criteriaSync.directorAckVersion || 0,
+      );
+      if (!Array.isArray(run.criteriaSync.sourceDocs)) {
+        run.criteriaSync.sourceDocs = [];
+      }
+    }
+    return run.criteriaSync;
+  }
+
+  syncContractWithCriteria(run) {
+    this.ensureCriteriaSyncState(run);
+    const goalItems = (run.traceability || []).filter((t) => t.tier === "goal");
+    const goalSummaries = goalItems.map((c) =>
+      c.rule ? `${c.title}: ${c.rule}` : c.title,
+    );
+    if (!run.context) run.context = {};
+    if (!run.context.contract) {
+      run.context.contract = {
+        milestoneTitle: run.title || "",
+        goal: run.goal || "",
+        goalCriteria: goalSummaries,
+        invariants: [],
+        outOfScope: [],
+        preRegisteredChecks: [],
+        undecidedDesignQuestions: [],
+      };
+    } else {
+      if (run.goal) run.context.contract.goal = run.goal;
+      run.context.contract.goalCriteria = goalSummaries;
+    }
+  }
+
+  checkCriteriaSync(run) {
+    const cs = this.ensureCriteriaSyncState(run);
+    const trace = run.traceability || [];
+    const goalCriteriaCount = trace.filter((t) => t.tier === "goal").length;
+    const milestoneCriteriaCount = trace.length - goalCriteriaCount;
+    const pendingDirectorSync = cs.version > cs.directorAckVersion;
+    const driftedDocs = [];
+    for (const doc of cs.sourceDocs || []) {
+      if (!doc?.path) continue;
+      const live = this.computeDocHash(doc.path);
+      if (!live.exists) {
+        driftedDocs.push({ path: doc.path, reason: "missing" });
+      } else if (doc.hash && live.hash !== doc.hash) {
+        driftedDocs.push({
+          path: doc.path,
+          reason: "modified",
+          syncedHash: doc.hash.slice(0, 12),
+          currentHash: live.hash.slice(0, 12),
+        });
+      }
+    }
+    return {
+      version: cs.version,
+      updatedAt: cs.updatedAt,
+      updatedBy: cs.updatedBy || "unknown",
+      directorAckVersion: cs.directorAckVersion,
+      directorAckAt: cs.directorAckAt || null,
+      pendingDirectorSync,
+      directorInSync: !pendingDirectorSync,
+      goalCriteriaCount,
+      milestoneCriteriaCount,
+      sourceDocs: (cs.sourceDocs || []).map((d) => ({
+        path: d.path,
+        syncedAt: d.syncedAt || null,
+      })),
+      driftedDocs,
+      inSync: !pendingDirectorSync && driftedDocs.length === 0,
     };
   }
 
@@ -555,6 +679,7 @@ export class StudioEngine extends EventEmitter {
     this.syncTeamMembers(run);
     const definition = this.normalizeTeamDefinition(run.teamDefinition);
     run.teamDefinition = definition;
+    const criteriaSync = this.checkCriteriaSync(run);
 
     const issues = [];
     const members = run.teamMembers || [];
@@ -655,10 +780,48 @@ export class StudioEngine extends EventEmitter {
       }
     }
 
+    if (isRunning && definition.requireCriteriaSync && criteriaSync.pendingDirectorSync) {
+      issues.push({
+        code: "criteria_director_desync",
+        severity: "high",
+        message: `Criteria updated to v${criteriaSync.version} (${criteriaSync.updatedBy}), but Director has only acknowledged v${criteriaSync.directorAckVersion}. Notify or sync the Director.`,
+        version: criteriaSync.version,
+        directorAckVersion: criteriaSync.directorAckVersion,
+      });
+    }
+
+    if (
+      isRunning &&
+      definition.requireCriteriaSync &&
+      criteriaSync.driftedDocs.length > 0
+    ) {
+      issues.push({
+        code: "criteria_source_doc_drift",
+        severity: "high",
+        message: `Linked design doc(s) changed since last criteria sync: ${criteriaSync.driftedDocs.map((d) => `${d.path} (${d.reason})`).join(", ")}. Reconcile Studio criteria with the docs.`,
+        driftedDocs: criteriaSync.driftedDocs,
+      });
+    }
+
+    if (
+      isRunning &&
+      definition.requireGoalCriteria &&
+      criteriaSync.goalCriteriaCount === 0 &&
+      criteriaSync.milestoneCriteriaCount > 0
+    ) {
+      issues.push({
+        code: "missing_goal_criteria",
+        severity: "medium",
+        message:
+          "Board has milestone/task checks but zero high-level outcome-oriented goal criteria (tier: \"goal\"). Separate enduring goal outcomes from task checks.",
+      });
+    }
+
     return {
       aligned: issues.length === 0,
       issueCount: issues.length,
       definition,
+      criteriaSync,
       issues,
     };
   }
@@ -944,13 +1107,26 @@ export class StudioEngine extends EventEmitter {
   // ================= CRITERIA, THINKING, BACKLOG & RISKS =================
   linkDesignThread(
     runId,
-    { threadId, link, title, rule, check, status = "testing" },
+    {
+      threadId,
+      link,
+      title,
+      rule,
+      check,
+      status = "testing",
+      tier = "milestone",
+      updatedBy = "user",
+      acknowledgeByDirector = false,
+    },
   ) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
-    run.traceability = run.traceability || [];
+    const cs = this.ensureCriteriaSyncState(run);
+    const validTier = tier === "goal" ? "goal" : "milestone";
+    const now = new Date().toISOString();
     const entry = {
-      id: `tr-${Date.now().toString(36)}`,
+      id: `tr-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 4)}`,
+      tier: validTier,
       threadId: threadId || null,
       link: link || null,
       title: title || "Design thread",
@@ -959,10 +1135,14 @@ export class StudioEngine extends EventEmitter {
       status: ["proven", "testing", "open", "risk"].includes(status)
         ? status
         : "testing",
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
     const existingIdx = threadId
-      ? run.traceability.findIndex((t) => t.threadId === threadId)
+      ? run.traceability.findIndex(
+          (t) =>
+            t.threadId === threadId &&
+            t.title.toLowerCase() === entry.title.toLowerCase(),
+        )
       : run.traceability.findIndex(
           (t) => t.title.toLowerCase() === entry.title.toLowerCase(),
         );
@@ -985,13 +1165,247 @@ export class StudioEngine extends EventEmitter {
         sliceId: title?.slice(0, 18),
       });
     }
+
+    cs.version += 1;
+    cs.updatedAt = now;
+    cs.updatedBy = updatedBy || "user";
+    if (acknowledgeByDirector || updatedBy === "director") {
+      cs.directorAckVersion = cs.version;
+      cs.directorAckAt = now;
+    }
+    this.syncContractWithCriteria(run);
+
     this.recordEvent(
       run,
       "design_linked",
-      `Updated Criteria Matrix: ${entry.title} (${entry.status})`,
+      `Updated ${validTier === "goal" ? "Goal" : "Milestone"} criteria (v${cs.version}): ${entry.title} (${entry.status})`,
     );
     this.saveRun(run);
     return run;
+  }
+
+  async updateCriteria(
+    runId,
+    {
+      goal = undefined,
+      criteria = undefined,
+      replaceTier = null,
+      sourceDocs = undefined,
+      updatedBy = "user",
+      acknowledgeByDirector = false,
+      notifyDirector = false,
+      summary = "",
+    } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const cs = this.ensureCriteriaSyncState(run);
+    const now = new Date().toISOString();
+
+    if (typeof goal === "string" && goal.trim()) {
+      run.goal = goal.trim();
+    }
+
+    if (Array.isArray(criteria)) {
+      if (replaceTier === "all") {
+        run.traceability = [];
+      } else if (replaceTier === "goal" || replaceTier === "milestone") {
+        run.traceability = run.traceability.filter(
+          (t) => t.tier !== replaceTier,
+        );
+      }
+
+      for (const raw of criteria) {
+        if (!raw || typeof raw !== "object") continue;
+        const title = String(raw.title || "").trim();
+        if (!title) continue;
+        const tier = raw.tier === "goal" ? "goal" : "milestone";
+        const status = ["proven", "testing", "open", "risk"].includes(
+          raw.status,
+        )
+          ? raw.status
+          : "open";
+        const entry = {
+          id:
+            raw.id ||
+            `tr-${tier === "goal" ? "g" : "m"}-${crypto.randomUUID().slice(0, 6)}`,
+          tier,
+          threadId: raw.threadId || null,
+          link: raw.link || null,
+          title,
+          rule: String(raw.rule || "").trim(),
+          check: String(raw.check || "").trim(),
+          status,
+          updatedAt: now,
+        };
+        const idx = raw.id
+          ? run.traceability.findIndex((t) => t.id === raw.id)
+          : run.traceability.findIndex(
+              (t) =>
+                t.tier === tier &&
+                t.title.trim().toLowerCase() === title.toLowerCase(),
+            );
+        if (idx >= 0) {
+          run.traceability[idx] = {
+            ...run.traceability[idx],
+            ...entry,
+            id: run.traceability[idx].id,
+          };
+        } else {
+          run.traceability.push(entry);
+        }
+      }
+    }
+
+    if (Array.isArray(sourceDocs)) {
+      const seen = new Set();
+      const nextDocs = [];
+      for (const item of sourceDocs) {
+        const docPath = String(
+          typeof item === "string" ? item : item?.path || "",
+        ).trim();
+        if (!docPath || seen.has(docPath.toLowerCase())) continue;
+        seen.add(docPath.toLowerCase());
+        const live = this.computeDocHash(docPath);
+        nextDocs.push({
+          path: docPath,
+          hash: live.hash,
+          syncedAt: now,
+        });
+      }
+      cs.sourceDocs = nextDocs;
+    } else if (cs.sourceDocs?.length) {
+      // Refresh hashes of already-linked docs when criteria are explicitly updated
+      cs.sourceDocs = cs.sourceDocs.map((d) => {
+        const live = this.computeDocHash(d.path);
+        return {
+          path: d.path,
+          hash: live.exists ? live.hash : d.hash,
+          syncedAt: now,
+        };
+      });
+    }
+
+    cs.version += 1;
+    cs.updatedAt = now;
+    cs.updatedBy = updatedBy || "user";
+    if (acknowledgeByDirector || updatedBy === "director") {
+      cs.directorAckVersion = cs.version;
+      cs.directorAckAt = now;
+    }
+    this.syncContractWithCriteria(run);
+
+    this.recordEvent(
+      run,
+      "criteria_updated",
+      `Criteria updated to v${cs.version} (${run.traceability.filter((t) => t.tier === "goal").length} goal, ${run.traceability.filter((t) => t.tier !== "goal").length} milestone)${summary ? ` — ${summary}` : ""}`,
+    );
+    this.recordCheckpoint(run, `Criteria v${cs.version}`);
+    this.saveRun(run);
+
+    let notified = false;
+    if (notifyDirector) {
+      this.syncTeamMembers(run);
+      const directorMember = (run.teamMembers || []).find(
+        (m) => m.role === "director" && m.status !== "retired",
+      );
+      const directorThreadId =
+        run.context?.controlThreadId || directorMember?.threadId || null;
+      const goalCriteria = run.traceability.filter((t) => t.tier === "goal");
+      const milestoneCriteria = run.traceability.filter(
+        (t) => t.tier !== "goal",
+      );
+      if (run.mode === "live" && directorThreadId) {
+        try {
+          await notifyDirectorCriteriaSync({
+            threadId: directorThreadId,
+            runId: run.id,
+            title: run.title,
+            version: cs.version,
+            goal: run.goal,
+            goalCriteria,
+            milestoneCriteria,
+            sourceDocs: cs.sourceDocs || [],
+            summary,
+            env: this.env,
+          });
+          notified = true;
+        } catch (err) {
+          this.recordEvent(
+            run,
+            "criteria_notify_warn",
+            `Could not directly message Director thread: ${err.message}`,
+          );
+        }
+      }
+      if (!notified && run.mode === "live") {
+        try {
+          notified = await this.postToStudioWebhook({
+            action: "criteria_updated",
+            runId: run.id,
+            title: run.title,
+            version: cs.version,
+            directorThreadId,
+            summary,
+          });
+        } catch (err) {
+          this.recordEvent(
+            run,
+            "criteria_notify_warn",
+            `Criteria webhook warning: ${err.message}`,
+          );
+        }
+      }
+    }
+
+    return {
+      run,
+      criteriaSync: this.checkCriteriaSync(run),
+      alignment: this.validateTeamAlignment(run),
+      notified,
+    };
+  }
+
+  acknowledgeCriteria(
+    runId,
+    {
+      version = null,
+      actor = "director",
+      note = "",
+      refreshSourceDocs = false,
+    } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const cs = this.ensureCriteriaSyncState(run);
+    const now = new Date().toISOString();
+    const targetVersion =
+      version !== null && version !== undefined
+        ? Math.min(Number(version), cs.version)
+        : cs.version;
+    cs.directorAckVersion = Math.max(cs.directorAckVersion || 0, targetVersion);
+    cs.directorAckAt = now;
+    if (refreshSourceDocs && Array.isArray(cs.sourceDocs)) {
+      cs.sourceDocs = cs.sourceDocs.map((d) => {
+        const live = this.computeDocHash(d.path);
+        return {
+          path: d.path,
+          hash: live.exists ? live.hash : d.hash,
+          syncedAt: now,
+        };
+      });
+    }
+    this.recordEvent(
+      run,
+      "criteria_acknowledged",
+      `Criteria v${cs.directorAckVersion} acknowledged by ${actor}${note ? `: ${note}` : ""}`,
+    );
+    this.saveRun(run);
+    return {
+      run,
+      criteriaSync: this.checkCriteriaSync(run),
+      alignment: this.validateTeamAlignment(run),
+    };
   }
 
   async spawnThinking(runId, { topic, contextNotes = "" }) {
@@ -1074,6 +1488,7 @@ export class StudioEngine extends EventEmitter {
       rule,
       check,
       status = "testing",
+      tier = "milestone",
       threadId = null,
       link = null,
       backlogTitle = "",
@@ -1089,6 +1504,7 @@ export class StudioEngine extends EventEmitter {
       rule,
       check,
       status,
+      tier,
     });
     run.thinkingThreads = run.thinkingThreads || [];
     if (threadId) {
@@ -1775,6 +2191,7 @@ export class StudioEngine extends EventEmitter {
       run.teamDefinition = this.normalizeTeamDefinition();
     if (!Array.isArray(run.teamMembers)) run.teamMembers = [];
     if (!Array.isArray(run.directorReports)) run.directorReports = [];
+    this.ensureCriteriaSyncState(run);
 
     if (!run.stopBudget) {
       const sc = resolveStopConditions(this.config, run.profile);
@@ -2421,6 +2838,12 @@ export class StudioEngine extends EventEmitter {
       historyCount: run.history.length,
       interventionsCount: (run.interventions || []).length,
       traceabilityCount: (run.traceability || []).length,
+      goalCriteriaCount: (run.traceability || []).filter((t) => t.tier === "goal")
+        .length,
+      milestoneCriteriaCount: (run.traceability || []).filter(
+        (t) => t.tier !== "goal",
+      ).length,
+      criteriaSync: this.checkCriteriaSync(run),
       backlogCount: (run.backlog || []).length,
       openRisksCount: (run.risks || []).filter((r) => r.status !== "resolved")
         .length,
@@ -2969,9 +3392,21 @@ export class StudioEngine extends EventEmitter {
       node.finishedAt = new Date().toISOString();
       run.context.contract = res.output;
       run.traceability = run.traceability.filter((t) => !t.fromContract);
+      for (const [i, gc] of (res.output.goalCriteria || []).entries()) {
+        run.traceability.push({
+          id: "goal-" + i,
+          tier: "goal",
+          fromContract: true,
+          title: gc.length > 72 ? gc.slice(0, 69) + "…" : gc,
+          rule: gc,
+          check: "Verified across ordinary runs/scenarios and human review.",
+          status: "open",
+        });
+      }
       for (const [i, c] of (res.output.preRegisteredChecks || []).entries()) {
         run.traceability.push({
           id: "check-" + i,
+          tier: "milestone",
           fromContract: true,
           title: c.name,
           rule: c.expectedDirection,
@@ -2979,6 +3414,12 @@ export class StudioEngine extends EventEmitter {
           status: "open",
         });
       }
+      const cs = this.ensureCriteriaSyncState(run);
+      cs.version += 1;
+      cs.updatedAt = new Date().toISOString();
+      cs.updatedBy = "contract";
+      cs.directorAckVersion = cs.version;
+      cs.directorAckAt = cs.updatedAt;
       run.activeEdge = "contract->gate_design";
       run.lastTransition = "Milestone Contract synthesized → Sign-Off Gate";
       run.currentNode = "gate_design";

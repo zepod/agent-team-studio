@@ -323,3 +323,107 @@ test("validateTeamAlignment and reconcileTeam enforce team definition including 
   assert.equal(reconciled.alignment.aligned, true);
   assert.equal(reconciled.alignment.issueCount, 0);
 });
+
+test("criteria tiers, director desync, and source-doc drift are detected and cleared cleanly", async (t) => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-repo-"));
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-runs-"));
+  t.after(() => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  });
+
+  const designDir = path.join(repoDir, "Design");
+  fs.mkdirSync(designDir, { recursive: true });
+  const docPath = path.join(designDir, "LivingWoodland.md");
+  fs.writeFileSync(docPath, "# Initial criteria\n- Broad outcome\n", "utf8");
+
+  const config = {
+    ...loadWorkspaceConfig("config/workspace.json"),
+    repoPath: repoDir,
+  };
+  const e = new StudioEngine({
+    runsDir,
+    templates: loadTemplates("templates"),
+    config,
+    env: { STUDIO_AUTO_SUMMARY: "0" },
+  });
+
+  const r = e.importLiveRun({
+    id: "live-criteria-sync",
+    title: "Criteria sync test",
+    goal: "Old goal",
+    status: "running",
+    paused: false,
+    teamMembers: [
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+    ],
+    traceability: [
+      { title: "Task-level check only", rule: "Count constants", check: "Diff check", status: "open" },
+    ],
+    backlog: [
+      { id: "t1", title: "Active task", bucket: "active", acceptanceCriteria: ["Pass"] },
+    ],
+  });
+
+  // 1. Milestone-only criteria should trigger missing_goal_criteria
+  const initialAlign = e.validateTeamAlignment(r);
+  assert.ok(
+    initialAlign.issues.some((i) => i.code === "missing_goal_criteria"),
+    "Expected missing_goal_criteria when only milestone checks exist",
+  );
+
+  // 2. Updating criteria as user bumps version, syncs contract & sourceDoc hash, and flags criteria_director_desync
+  const upd = await e.updateCriteria(r.id, {
+    goal: "Believable living woodland with intuitive rules",
+    sourceDocs: ["Design/LivingWoodland.md"],
+    criteria: [
+      {
+        tier: "goal",
+        title: "Fluctuating homeostasis below ideal",
+        rule: "Untouched forest settles below ideal without breaking down.",
+        check: "Verified across 10-20 standard seeds.",
+        status: "open",
+      },
+    ],
+    updatedBy: "user",
+  });
+
+  assert.equal(r.goal, "Believable living woodland with intuitive rules");
+  assert.equal(r.context.contract.goal, r.goal);
+  assert.equal(r.context.contract.goalCriteria.length, 1);
+  assert.equal(upd.criteriaSync.goalCriteriaCount, 1);
+  assert.equal(upd.criteriaSync.milestoneCriteriaCount, 1);
+  assert.equal(upd.criteriaSync.pendingDirectorSync, true);
+  assert.ok(
+    upd.alignment.issues.some((i) => i.code === "criteria_director_desync"),
+  );
+  assert.ok(
+    !upd.alignment.issues.some((i) => i.code === "missing_goal_criteria"),
+  );
+
+  // 3. Director acknowledges criteria -> desync clears
+  const ack = e.acknowledgeCriteria(r.id, {
+    version: upd.criteriaSync.version,
+    actor: "director",
+    note: "Aligned with updated goal criteria",
+  });
+  assert.equal(ack.criteriaSync.pendingDirectorSync, false);
+  assert.equal(ack.alignment.aligned, true);
+
+  // 4. Editing the linked Design doc on disk triggers criteria_source_doc_drift
+  fs.writeFileSync(docPath, "# Updated criteria\n- Changed range\n", "utf8");
+  const drifted = e.validateTeamAlignment(r);
+  assert.ok(
+    drifted.issues.some((i) => i.code === "criteria_source_doc_drift"),
+    "Expected criteria_source_doc_drift after editing linked doc",
+  );
+
+  // 5. Re-syncing doc hashes clears the drift
+  const resynced = e.acknowledgeCriteria(r.id, {
+    actor: "director",
+    refreshSourceDocs: true,
+  });
+  assert.equal(resynced.criteriaSync.driftedDocs.length, 0);
+  assert.equal(resynced.alignment.aligned, true);
+});

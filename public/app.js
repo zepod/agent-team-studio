@@ -11,6 +11,8 @@ let cfg,
   spec,
   tpl,
   guard,
+  criteriaSync,
+  teamAlignment,
   selection = "thread",
   navLayer = "detail",
   seq = 0,
@@ -111,6 +113,8 @@ async function load(id = r?.id) {
   list = runs;
   r = data.run;
   guard = data.stopGuard;
+  criteriaSync = data.criteriaSync || null;
+  teamAlignment = data.teamAlignment || null;
   localStorage.setItem("studio.run", id);
   tpl = cfg.templates[r.templateId] || cfg.templates[cfg.defaultTemplate];
   spec =
@@ -197,26 +201,54 @@ function render() {
           "flat nav-back",
         )}${btn("×", () => deleteGoal(r), "flat", 'aria-label="Delete current goal" title="Delete goal"')}</div>
  <div class="block" style="background:#1b2929"><h3>${esc(r.title)}</h3><p class="small">${esc(r.goal)}</p>
- ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven</div>
+ ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven${criteriaSync ? ` · v${esc(criteriaSync.version)}${criteriaSync.inSync ? "" : " ⚠"}` : ""}</div>
  <hr>
- ${heading("Success criteria", btn("+", criterion, "flat", 'aria-label="Add criterion"'))}
+ ${heading("Goal criteria", btn("+", () => criterion("goal"), "flat", 'aria-label="Add goal criterion"'))}
  ${
    r.traceability
-     .map((t, i) =>
+     .map((t, i) => [t, i])
+     .filter(([t]) => t.tier === "goal")
+     .map(([t, i]) =>
        pick(
          stamp(t.status) + "<br>" + esc(t.title),
          "criterion:" + i,
          "block flat",
        ),
      )
-     .join("") || '<p class="small">No criteria linked yet.</p>'
+     .join("") ||
+   '<p class="small warn">No high-level goal criteria yet.</p>'
+ }
+ <hr>
+ ${heading("Milestone checks", btn("+", () => criterion("milestone"), "flat", 'aria-label="Add milestone check"'))}
+ ${
+   r.traceability
+     .map((t, i) => [t, i])
+     .filter(([t]) => t.tier !== "goal")
+     .map(([t, i]) =>
+       pick(
+         stamp(t.status) + "<br>" + esc(t.title),
+         "criterion:" + i,
+         "block flat",
+       ),
+     )
+     .join("") || '<p class="small">No milestone checks linked yet.</p>'
  }
  <hr>
  ${pick("Stop conditions", "guard", "block flat")}
  ${pick("Checkpoints", "checkpoints", "block flat")}</div>`;
+  const criteriaIssues = (teamAlignment?.issues || []).filter((i) =>
+    [
+      "criteria_director_desync",
+      "criteria_source_doc_drift",
+      "missing_goal_criteria",
+    ].includes(i.code),
+  );
   $("#stage").innerHTML =
     (r.paused
       ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
+      : "") +
+    (criteriaIssues.length
+      ? `<div class="warn" style="padding:10px 12px;border:1px solid var(--amber);border-radius:8px;margin-bottom:12px"><b>Criteria sync alert</b>${criteriaIssues.map((i) => `<p class="small" style="margin:4px 0">${esc(i.message)}</p>`).join("")}<div class="row" style="margin-top:6px">${criteriaSync?.pendingDirectorSync || criteriaSync?.driftedDocs?.length ? btn("Mark synced & ack v" + esc(criteriaSync?.version ?? 0), () => post("criteria-ack", { actor: "user", refreshSourceDocs: true })) : ""}${criteriaIssues.some((i) => i.code === "missing_goal_criteria") ? btn("+ Add goal criterion", () => criterion("goal")) : ""}</div></div>`
       : "") +
     (r.status === "failed"
       ? `<p class="failed">${esc(r.nodes[r.currentNode]?.error || "Execution failed")}</p>`
@@ -519,13 +551,20 @@ function inspect() {
   if (kind === "criterion") {
     const c = r.traceability[id];
     if (!c) return "";
+    const tier = c.tier === "goal" ? "goal" : "milestone";
     return (
       heading(c.title) +
+      `<small>${tier === "goal" ? "High-level goal outcome" : "Milestone / task check"}</small>` +
+      choices(
+        { goal: "Goal outcome", milestone: "Milestone check" },
+        tier,
+        (nextTier) => post("link-thread", { ...c, tier: nextTier }),
+      ) +
       `<p>${esc(c.rule)}</p><h3>Success check</h3><p>${esc(c.check)}</p>` +
       choices(
         { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
         c.status,
-        (status) => post("link-thread", { ...c, status }),
+        (status) => post("link-thread", { ...c, tier, status }),
       ) +
       "<hr>" +
       link(c.link)
@@ -707,12 +746,19 @@ function addReport() {
     (d) => post("report", { author: "user", text: d.text }),
   );
 }
-function criterion() {
+function criterion(defaultTier = "goal") {
   ask(
-    "New criterion",
-    field("title", "Name") +
-      field("rule", "Rule") +
-      field("check", "Success check"),
+    defaultTier === "goal" ? "New goal criterion" : "New milestone check",
+    `<label>Tier<select name="tier">${options(
+      [
+        ["goal", "Goal outcome (high-level, enduring)"],
+        ["milestone", "Milestone / task check"],
+      ],
+      defaultTier === "milestone" ? "milestone" : "goal",
+    )}</select></label>` +
+      field("title", "Name") +
+      field("rule", "Outcome or rule") +
+      field("check", "How to verify"),
     (d) => post("link-thread", { ...d, status: "open" }),
   );
 }
