@@ -14,6 +14,7 @@ let cfg,
   criteriaSync,
   teamAlignment,
   sleepState = { armed: false, status: "idle", busyReason: null },
+  remoteState = { enabled: false, status: "stopped", publicUrl: null, magicUrl: null },
   selection = "thread",
   navLayer = "detail",
   seq = 0,
@@ -156,6 +157,73 @@ async function toggleSleepWhenDone() {
   );
   render();
 }
+function openRemoteModal() {
+  const isLocal = ["localhost", "127.0.0.1"].includes(location.hostname);
+  const d = $("dialog"),
+    form = $("form");
+  const draw = () => {
+    const running = remoteState?.status === "running" && remoteState?.publicUrl;
+    form.innerHTML =
+      heading("Phone & Remote Access") +
+      `<p class="small">Exposes Agent Team Studio over HTTPS via Cloudflare Tunnel, gated by your local access token (stored in <code>.env.local</code>).</p>` +
+      (running
+        ? `<label>Public URL<input readonly value="${esc(remoteState.publicUrl)}"></label>` +
+          (remoteState.magicUrl
+            ? `<label>One-tap phone login link<input readonly value="${esc(remoteState.magicUrl)}"></label>`
+            : "") +
+          `<div class="row" style="margin-top:12px">${
+            remoteState.magicUrl
+              ? `<button type="button" class="primary" id="copy-magic">Copy phone login link</button>`
+              : ""
+          }${isLocal ? `<button type="button" id="stop-tunnel">Stop tunnel</button>` : ""}<button type="button" id="cancel">Close</button></div>`
+        : `<p class="small">${remoteState?.error ? `<span class="failed">${esc(remoteState.error)}</span>` : "Tunnel is currently stopped."}</p>` +
+          `<div class="row" style="margin-top:12px">${
+            isLocal
+              ? `<button type="button" class="primary" id="start-tunnel">Start public HTTPS URL</button>`
+              : ""
+          }<button type="button" id="cancel">Close</button></div>`);
+    $("#cancel").onclick = () => d.close();
+    const copyBtn = $("#copy-magic");
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(remoteState.magicUrl);
+          notice("Copied one-tap phone login link.");
+        } catch {
+          notice("Select and copy the link from the box above.");
+        }
+      };
+    }
+    const startBtn = $("#start-tunnel");
+    if (startBtn) {
+      startBtn.onclick = async () => {
+        startBtn.disabled = true;
+        startBtn.textContent = "Starting Cloudflare Tunnel…";
+        try {
+          const res = await api("remote", { enabled: true });
+          remoteState = res.remote || remoteState;
+          render();
+          draw();
+        } catch (err) {
+          remoteState = { ...remoteState, error: err.message };
+          draw();
+        }
+      };
+    }
+    const stopBtn = $("#stop-tunnel");
+    if (stopBtn) {
+      stopBtn.onclick = async () => {
+        stopBtn.disabled = true;
+        const res = await api("remote", { enabled: false });
+        remoteState = res.remote || { enabled: false, status: "stopped" };
+        render();
+        draw();
+      };
+    }
+  };
+  draw();
+  d.showModal();
+}
 function render() {
   actions = [];
   const waiting = r.status === "waiting_human" && !r.paused;
@@ -180,6 +248,12 @@ function render() {
    toggleSleepWhenDone,
    sleepState?.armed ? "warn" : "",
    `title="${esc(sleepState?.armed ? sleepState.busyReason || "Will sleep this PC once all team work finishes (click to cancel)" : "Put this local PC to sleep once all active team work finishes")}"`,
+ )}
+ ${btn(
+   remoteState?.status === "running" ? "🌐 Live URL" : "🌐 Remote",
+   openRemoteModal,
+   remoteState?.status === "running" ? "mint" : "",
+   `title="${esc(remoteState?.publicUrl || "Expose HTTPS URL for your phone")}"`,
  )}
  ${btn("+ Explore idea", think)}
  ${btn("+ New run", newRun, "primary")}`;
@@ -924,6 +998,7 @@ for (const split of document.querySelectorAll(".split")) {
 try {
   cfg = await api("config");
   sleepState = cfg.sleepWhenDone || sleepState;
+  remoteState = cfg.remote || remoteState;
   await load(localStorage.getItem("studio.run"));
   const events = new EventSource("/api/events");
   let reload;
@@ -934,6 +1009,12 @@ try {
   events.addEventListener("sleep:update", (e) => {
     try {
       sleepState = JSON.parse(e.data);
+      render();
+    } catch {}
+  });
+  events.addEventListener("remote:update", (e) => {
+    try {
+      remoteState = JSON.parse(e.data);
       render();
     } catch {}
   });

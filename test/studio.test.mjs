@@ -1,5 +1,6 @@
 ﻿import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -535,4 +536,71 @@ test("sleepWhenDone waits while team work is active and triggers once after idle
   assert.equal(sleepCalls, 1);
   assert.equal(e.getSleepWhenDone().armed, false);
   assert.equal(e.getSleepWhenDone().status, "triggered");
+});
+
+test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer auth", async (t) => {
+  const { options } = setup(t);
+  const { server } = createServer({
+    runsDir: options.runsDir,
+    configPath: "config/workspace.json",
+    accessToken: "super-secret-phone-token",
+    allowedHosts: ["*.trycloudflare.com"],
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const remoteHost = "demo-studio.trycloudflare.com";
+
+  const req = (reqPath, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const r = http.request(
+        { hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => (body += c));
+          res.on("end", () =>
+            resolve({ status: res.statusCode, headers: res.headers, body }),
+          );
+        },
+      );
+      r.on("error", reject);
+      r.end();
+    });
+
+  // 1. Unauthenticated API call on allowed remote host returns 401
+  const unauthApi = await req("/api/runs", { host: remoteHost });
+  assert.equal(unauthApi.status, 401);
+
+  // 2. Unauthenticated HTML request returns 401 login page
+  const unauthHtml = await req("/", { host: remoteHost });
+  assert.equal(unauthHtml.status, 401);
+  assert.match(unauthHtml.body, /Sign in/);
+
+  // 3. Disallowed remote host returns 403
+  const badHost = await req("/api/runs", { host: "evil.example.org" });
+  assert.equal(badHost.status, 403);
+
+  // 4. Magic link sets HttpOnly session cookie and redirects to /
+  const magic = await req("/?token=super-secret-phone-token", {
+    host: remoteHost,
+  });
+  assert.equal(magic.status, 302);
+  const cookie = magic.headers["set-cookie"]?.[0];
+  assert.ok(cookie && cookie.includes("studio_session="));
+
+  // 5. Session cookie unlocks API on remote host
+  const authedApi = await req("/api/runs", {
+    host: remoteHost,
+    cookie: cookie.split(";")[0],
+  });
+  assert.equal(authedApi.status, 200);
+
+  // 6. Bearer token also unlocks API on remote host
+  const bearerApi = await req("/api/runs", {
+    host: remoteHost,
+    authorization: "Bearer super-secret-phone-token",
+  });
+  assert.equal(bearerApi.status, 200);
+
+  await new Promise((resolve) => server.close(resolve));
 });

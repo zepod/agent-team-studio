@@ -1,9 +1,11 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StudioEngine } from "./engine.mjs";
 import { getOrchestratorStatus } from "./orchestrator-adapter.mjs";
+import { TunnelManager, ensureAccessToken } from "./tunnel.mjs";
 import {
   loadTemplates,
   resolveTemplate,
@@ -79,17 +81,100 @@ function readBody(req) {
   });
 }
 
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  if (!ba.length || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function sessionDigest(token) {
+  return crypto
+    .createHmac("sha256", String(token))
+    .update("agent-team-studio-session-v1")
+    .digest("base64url");
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    out[part.slice(0, idx).trim()] = decodeURIComponent(
+      part.slice(idx + 1).trim(),
+    );
+  }
+  return out;
+}
+
+function renderLoginPage(errorMsg = "") {
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sign in · Agent Team Studio</title>
+    <style>
+      *{box-sizing:border-box}
+      body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:#101317;color:#ebeff5;font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+      main{width:min(380px,100%);background:#15191f;border:1px solid #2a3039;border-radius:14px;padding:24px;box-shadow:0 12px 36px #0006}
+      h1{margin:0 0 6px;font-size:19px}
+      p{margin:0 0 16px;color:#a2acbb;font-size:13.5px}
+      input,button{width:100%;font:inherit;border-radius:8px;padding:11px 12px;border:1px solid #343d49}
+      input{background:#1c222b;color:#ebeff5;margin-bottom:12px}
+      button{background:#78e1be;color:#08251c;border:0;font-weight:650;cursor:pointer}
+      button:hover{background:#a0efd5}
+      .err{color:#ff9799;font-size:13px;margin:0 0 12px}
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Agent Team Studio</h1>
+      <p>Enter your access token to open the dashboard on this device.</p>
+      ${errorMsg ? `<p class="err">${errorMsg}</p>` : ""}
+      <form id="f">
+        <input type="password" name="token" placeholder="Access token" autocomplete="current-password" required autofocus />
+        <button type="submit">Sign in</button>
+      </form>
+      <p id="msg" class="err" hidden></p>
+    </main>
+    <script>
+      document.getElementById("f").onsubmit = async (e) => {
+        e.preventDefault();
+        const token = e.target.token.value.trim();
+        const msg = document.getElementById("msg");
+        msg.hidden = true;
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        if (r.ok) return location.replace("/");
+        const d = await r.json().catch(() => ({}));
+        msg.textContent = d.error || "Invalid token";
+        msg.hidden = false;
+      };
+    </script>
+  </body>
+</html>`;
+}
+
 export function createServer({
   port = Number(process.env.PORT || 4321),
   host = "127.0.0.1",
   runsDir = RUNS_DIR,
   templatesDir = TEMPLATES_DIR,
   configPath = null,
+  accessToken = null,
+  allowedHosts = null,
+  envLocalPath = ENV_LOCAL_PATH,
 } = {}) {
   const config = loadWorkspaceConfig(configPath);
   const templates = loadTemplates(templatesDir);
   const engine = new StudioEngine({ config, templates, runsDir });
   const sseClients = new Set();
+  const getToken = () =>
+    (accessToken ?? process.env.STUDIO_ACCESS_TOKEN ?? "").trim();
 
   function broadcast(eventName, payload) {
     const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -100,6 +185,70 @@ export function createServer({
         sseClients.delete(res);
       }
     }
+  }
+
+  const tunnel = new TunnelManager({
+    rootDir: ROOT,
+    envLocalPath,
+    port,
+    onChange: (st) => broadcast("remote:update", st),
+  });
+
+  function isHostAllowed(authority, actualPort) {
+    if (!authority) return { ok: false, isLocal: false };
+    const localHosts = [
+      `localhost:${actualPort}`,
+      `127.0.0.1:${actualPort}`,
+    ];
+    if (localHosts.includes(authority)) return { ok: true, isLocal: true };
+    const envAllowed = (
+      allowedHosts ??
+      (process.env.STUDIO_ALLOWED_HOSTS || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    const activeTunnelHost = tunnel.state.hostname;
+    const hostNoPort = authority.replace(/:\d+$/, "").toLowerCase();
+    const matched =
+      (activeTunnelHost && authority.toLowerCase() === activeTunnelHost.toLowerCase()) ||
+      envAllowed.some((pattern) => {
+        const p = pattern.toLowerCase();
+        if (p.startsWith("*.")) return hostNoPort.endsWith(p.slice(1));
+        return authority.toLowerCase() === p || hostNoPort === p;
+      });
+    return { ok: matched, isLocal: false };
+  }
+
+  function isAuthenticated(req) {
+    const token = getToken();
+    if (!token) return false;
+    const auth = String(req.headers.authorization || "");
+    if (auth.startsWith("Bearer ") && safeEqual(auth.slice(7).trim(), token)) {
+      return true;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies.studio_session && safeEqual(cookies.studio_session, sessionDigest(token))) {
+      return true;
+    }
+    return false;
+  }
+
+  function setSessionCookie(req, res, token) {
+    const isHttps =
+      req.headers["x-forwarded-proto"] === "https" ||
+      req.headers.origin?.startsWith("https://");
+    const cookie = [
+      `studio_session=${encodeURIComponent(sessionDigest(token))}`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      "Max-Age=2592000",
+      isHttps ? "Secure" : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
+    res.setHeader("Set-Cookie", cookie);
   }
 
   engine.on("run:update", (summary) => broadcast("run:update", summary));
@@ -139,20 +288,20 @@ export function createServer({
   const server = http.createServer(async (req, res) => {
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
     );
     res.setHeader("Referrer-Policy", "no-referrer");
     const authority = req.headers.host;
+    const actualPort = server.address().port;
+    const hostCheck = isHostAllowed(authority, actualPort);
+    const allowedOrigins = [`http://${authority}`, `https://${authority}`];
     if (
-      ![
-        `localhost:${server.address().port}`,
-        `127.0.0.1:${server.address().port}`,
-      ].includes(authority) ||
-      (req.headers.origin && req.headers.origin !== `http://${authority}`) ||
+      !hostCheck.ok ||
+      (req.headers.origin && !allowedOrigins.includes(req.headers.origin)) ||
       (req.method === "POST" &&
         !req.headers["content-type"]?.startsWith("application/json"))
     ) {
-      return sendJson(res, 403, { error: "Local JSON requests only" });
+      return sendJson(res, 403, { error: "Forbidden host or content type" });
     }
     let url;
     try {
@@ -161,6 +310,54 @@ export function createServer({
       return sendJson(res, 400, { error: "Invalid URL" });
     }
     const pathname = url.pathname;
+
+    // Remote requests always require STUDIO_ACCESS_TOKEN (fail closed).
+    if (!hostCheck.isLocal) {
+      const token = getToken();
+      if (!token) {
+        return sendJson(res, 403, {
+          error: "Remote access disabled (STUDIO_ACCESS_TOKEN not set)",
+        });
+      }
+      if (req.method === "GET" && pathname === "/" && url.searchParams.has("token")) {
+        const provided = url.searchParams.get("token") || "";
+        if (safeEqual(provided, token)) {
+          setSessionCookie(req, res, token);
+          res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
+          return res.end();
+        }
+        res.writeHead(401, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        return res.end(renderLoginPage("Invalid access token."));
+      }
+      if (req.method === "POST" && pathname === "/api/auth/login") {
+        const body = await readBody(req);
+        if (!safeEqual(body.token, token)) {
+          return sendJson(res, 401, { error: "Invalid access token" });
+        }
+        setSessionCookie(req, res, token);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && pathname === "/api/auth/logout") {
+        res.setHeader(
+          "Set-Cookie",
+          "studio_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+        );
+        return sendJson(res, 200, { ok: true });
+      }
+      if (!isAuthenticated(req)) {
+        if (pathname.startsWith("/api/")) {
+          return sendJson(res, 401, { error: "Authentication required" });
+        }
+        res.writeHead(401, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        return res.end(renderLoginPage());
+      }
+    }
 
     try {
       if (req.method === "GET" && pathname === "/api/events") {
@@ -198,12 +395,47 @@ export function createServer({
           teamSpecsByTemplate,
           orchestrator: getOrchestratorStatus(),
           sleepWhenDone: engine.getSleepWhenDone(),
+          remote: tunnel.getStatus({
+            includeMagic: hostCheck.isLocal,
+            token: getToken(),
+          }),
           workspaceLock: engine.workspaceLock.status(),
         });
       }
 
       if (req.method === "GET" && pathname === "/api/runs") {
         return sendJson(res, 200, { runs: engine.listRuns() });
+      }
+
+      if (req.method === "GET" && pathname === "/api/remote") {
+        return sendJson(res, 200, {
+          remote: tunnel.getStatus({
+            includeMagic: hostCheck.isLocal,
+            token: getToken(),
+          }),
+        });
+      }
+
+      if (req.method === "POST" && pathname === "/api/remote") {
+        if (!hostCheck.isLocal) {
+          return sendJson(res, 403, {
+            error: "Tunnel controls are available from localhost only.",
+          });
+        }
+        const body = await readBody(req);
+        if (body.enabled) {
+          const token = ensureAccessToken(envLocalPath);
+          const remote = await tunnel.start(actualPort);
+          return sendJson(res, 200, {
+            ok: true,
+            remote: tunnel.getStatus({ includeMagic: true, token }),
+            started: remote,
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          remote: tunnel.stop(),
+        });
       }
 
       if (req.method === "GET" && pathname === "/api/sleep-when-done") {
@@ -511,10 +743,11 @@ export function createServer({
   });
 
   server.on("close", () => {
+    tunnel.stop();
     watcher.close();
     clearTimeout(watchTimer);
   });
-  return { server, engine, port, host };
+  return { server, engine, tunnel, port, host };
 }
 
 const isMain =
