@@ -179,3 +179,86 @@ test("HTTP accepts local JSON and rejects cross-origin changes", async (t) => {
   assert.equal(engine.getRun(created.run.id), null);
   await new Promise((resolve) => server.close(resolve));
 });
+
+test("running or resuming a live team reconciles paused members and dispatches full roster", async (t) => {
+  const { engine: e } = setup(t);
+  const posted = [];
+  e.env = { STUDIO_AUTO_SUMMARY: "0", STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" };
+  e.postToStudioWebhook = async (payload) => {
+    posted.push(payload);
+    return true;
+  };
+
+  const r = e.importLiveRun({
+    id: "live-team-sync",
+    title: "Integrated milestone",
+    goal: "Deliver verified milestone with active reviewer and criteria",
+    status: "running",
+    paused: false,
+    boundScheduleIds: ["sched-reviewer"],
+    context: { controlThreadId: "thread-director" },
+    teamMembers: [
+      {
+        id: "reviewer",
+        role: "reviewer",
+        label: "Strategic Reviewer",
+        threadId: "thread-reviewer",
+        scheduleIds: ["sched-reviewer"],
+        status: "paused",
+      },
+      {
+        id: "worker",
+        role: "worker",
+        label: "Implementer",
+        threadId: "thread-worker",
+        status: "active",
+      },
+      {
+        id: "old-worker",
+        role: "worker",
+        label: "Retired Worker",
+        threadId: "thread-retired",
+        status: "retired",
+      },
+    ],
+    backlog: [
+      { id: "t1", title: "Sharp task", bucket: "active", acceptanceCriteria: ["Pass check"] },
+      { id: "t2", title: "Missing criteria task", bucket: "next", acceptanceCriteria: [] },
+    ],
+  });
+
+  // Allow microtask webhook dispatch from importLiveRun to flush
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(
+    r.teamMembers.find((m) => m.id === "reviewer").status,
+    "active",
+  );
+  assert.equal(
+    r.teamMembers.find((m) => m.id === "old-worker").status,
+    "retired",
+  );
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].action, "resume_team");
+  assert.deepEqual(
+    posted[0].threadIds.sort(),
+    ["thread-director", "thread-reviewer", "thread-worker"],
+  );
+  assert.deepEqual(posted[0].scheduleIds, ["sched-reviewer"]);
+
+  const summary = e.summarizeRun(r);
+  assert.equal(summary.activeMembersCount, 3);
+  assert.equal(summary.pausedMembersCount, 0);
+  assert.equal(summary.tasksWithoutCriteriaCount, 1);
+
+  await e.pauseTeam(r.id, { reason: "Pause all" });
+  assert.equal(r.teamMembers.find((m) => m.id === "reviewer").status, "paused");
+  assert.equal(posted.at(-1).action, "pause_team");
+  assert.ok(posted.at(-1).threadIds.includes("thread-reviewer"));
+
+  await e.resumeTeam(r.id, { resumeNote: "Resume all" });
+  assert.equal(r.teamMembers.find((m) => m.id === "reviewer").status, "active");
+  assert.equal(posted.at(-1).action, "resume_team");
+  assert.ok(posted.at(-1).threadIds.includes("thread-reviewer"));
+  assert.ok(posted.at(-1).scheduleIds.includes("sched-reviewer"));
+});

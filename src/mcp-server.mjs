@@ -423,10 +423,18 @@ export async function handleToolCall(name, args = {}) {
             status: detail.status,
             paused: detail.paused,
             team: detail.teamSummary,
+            teamMembers: detail.teamMembers || [],
+            boundScheduleIds: detail.options?.boundScheduleIds || [],
             statuses: detail.statuses,
             currentNode: detail.currentNode,
             openRisks: (detail.risks || []).filter(
               (r) => r.status !== "resolved",
+            ).length,
+            tasksWithoutCriteria: (detail.backlog || []).filter(
+              (b) =>
+                b.bucket !== "done" &&
+                b.bucket !== "deferred" &&
+                !(b.acceptanceCriteria || []).length,
             ).length,
             checkpoints: (detail.history || []).map((h) => ({
               index: h.index,

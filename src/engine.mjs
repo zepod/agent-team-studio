@@ -435,8 +435,14 @@ export class StudioEngine extends EventEmitter {
         ({ position, actor, state }) => ({ position, actor, state }),
       ),
       traceability: spec.traceability || [],
-      backlog: spec.backlog || [],
+      backlog: (spec.backlog || []).map((b) => ({
+        ...b,
+        acceptanceCriteria: this.normalizeAcceptanceCriteria(
+          b.acceptanceCriteria || [],
+        ),
+      })),
       risks: spec.risks || [],
+      teamMembers: [],
       thinkingThreads: spec.thinkingThreads || [],
       healthStatus: spec.healthStatus || "unknown",
       healthAudits: spec.healthAudits || [],
@@ -446,10 +452,35 @@ export class StudioEngine extends EventEmitter {
       history: spec.history || [],
     };
 
+    this.syncTeamMembers(run, spec.teamMembers);
+    const reactivated =
+      !run.paused && run.status === "running"
+        ? this.reconcileTeamMembers(run, { targetStatus: "active" })
+        : [];
+    if (reactivated.length) {
+      this.recordEvent(
+        run,
+        "team_members_reconciled",
+        `Activated ${reactivated.length} paused team member(s) on launch: ${reactivated.map((m) => m.label || m.role).join(", ")}`,
+      );
+    }
+
     this.recordEvent(run, "live_attached", `Attached live run "${run.title}"`);
     this.recordCheckpoint(run, "Attached Live State");
     this.runs.set(id, run);
     this.saveRun(run);
+
+    if (reactivated.length && run.mode === "live") {
+      this.dispatchLiveTeamControl(run, "resume_team", {
+        resumeNote: "Team launched — ensuring all team members are active.",
+      }).catch((err) => {
+        this.recordEvent(
+          run,
+          "live_resume_warn",
+          `Live member reconciliation webhook warning: ${err.message}`,
+        );
+      });
+    }
 
     if (
       run.options.attachedThreadId &&
@@ -463,6 +494,176 @@ export class StudioEngine extends EventEmitter {
       );
     }
     return run;
+  }
+
+  normalizeTeamMember(member, fallbackIdx = 0) {
+    if (!member || typeof member !== "object") return null;
+    const role = String(member.role || "worker").trim() || "worker";
+    const status = ["active", "paused", "retired"].includes(member.status)
+      ? member.status
+      : "active";
+    const scheduleIds = Array.isArray(member.scheduleIds)
+      ? [...new Set(member.scheduleIds.map((s) => String(s).trim()).filter(Boolean))]
+      : [];
+    const threadId = member.threadId ? String(member.threadId).trim() : null;
+    const id =
+      (member.id && String(member.id).trim()) ||
+      (threadId ? `${role}:${threadId}` : `${role}-${fallbackIdx + 1}`);
+    return {
+      id,
+      role,
+      label: String(member.label || role).trim(),
+      threadId,
+      link: member.link || null,
+      model: member.model || null,
+      scheduleIds,
+      status,
+      updatedAt: member.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  syncTeamMembers(run, explicitMembers = null) {
+    const existing = Array.isArray(explicitMembers)
+      ? explicitMembers
+      : Array.isArray(run.teamMembers)
+        ? run.teamMembers
+        : [];
+    const normalized = [];
+    const upsert = (candidate) => {
+      const m = this.normalizeTeamMember(candidate, normalized.length);
+      if (!m) return;
+      const idx = normalized.findIndex(
+        (x) =>
+          (m.threadId && x.threadId && x.threadId === m.threadId) ||
+          x.id === m.id,
+      );
+      if (idx >= 0) {
+        normalized[idx] = {
+          ...normalized[idx],
+          ...m,
+          scheduleIds: [
+            ...new Set([
+              ...(normalized[idx].scheduleIds || []),
+              ...(m.scheduleIds || []),
+            ]),
+          ],
+          updatedAt: new Date().toISOString(),
+        };
+      } else {
+        normalized.push(m);
+      }
+    };
+
+    for (const m of existing) upsert(m);
+
+    if (run.context?.controlThreadId) {
+      upsert({
+        id: "director",
+        role: "director",
+        label: "Director",
+        threadId: run.context.controlThreadId,
+        link: run.context.controlThreadLink || null,
+        status: run.paused ? "paused" : "active",
+      });
+    }
+    const workerThreadId =
+      run.options?.attachedThreadId ||
+      run.nodes?.loops?.threads?.[0]?.threadId ||
+      null;
+    if (workerThreadId) {
+      upsert({
+        id: "worker",
+        role: "worker",
+        label: "Worker",
+        threadId: workerThreadId,
+        link: run.nodes?.loops?.threads?.[0]?.link || null,
+        model: run.nodes?.loops?.threads?.[0]?.model || null,
+        status: run.paused ? "paused" : "active",
+      });
+    }
+    const reviewerThread = run.nodes?.evaluator?.threads?.[0] || null;
+    if (reviewerThread?.threadId) {
+      upsert({
+        id: "reviewer",
+        role: "reviewer",
+        label: "Reviewer",
+        threadId: reviewerThread.threadId,
+        link: reviewerThread.link || null,
+        model: reviewerThread.model || null,
+        scheduleIds: Array.isArray(run.options?.boundScheduleIds)
+          ? run.options.boundScheduleIds
+          : [],
+        status: run.paused ? "paused" : "active",
+      });
+    }
+
+    run.teamMembers = normalized;
+    return run.teamMembers;
+  }
+
+  reconcileTeamMembers(run, { targetStatus = "active" } = {}) {
+    this.syncTeamMembers(run);
+    const changed = [];
+    const now = new Date().toISOString();
+    for (const m of run.teamMembers) {
+      if (m.status === "retired") continue;
+      if (m.status !== targetStatus) {
+        m.status = targetStatus;
+        m.updatedAt = now;
+        changed.push(m);
+      }
+    }
+    return changed;
+  }
+
+  collectTeamControlTargets(run) {
+    this.syncTeamMembers(run);
+    const activeOrPaused = (run.teamMembers || []).filter(
+      (m) => m.status !== "retired",
+    );
+    const workerThreadId =
+      run.options?.attachedThreadId ||
+      run.nodes?.loops?.threads?.[0]?.threadId ||
+      activeOrPaused.find((m) => m.role === "worker")?.threadId ||
+      null;
+    const reviewerThreadId =
+      run.nodes?.evaluator?.threads?.[0]?.threadId ||
+      activeOrPaused.find((m) => m.role === "reviewer")?.threadId ||
+      null;
+    const threadIds = [
+      ...new Set(
+        [
+          workerThreadId,
+          reviewerThreadId,
+          run.context?.controlThreadId,
+          ...activeOrPaused.map((m) => m.threadId),
+        ].filter(Boolean),
+      ),
+    ];
+    const scheduleIds = [
+      ...new Set(
+        [
+          ...(Array.isArray(run.options?.boundScheduleIds)
+            ? run.options.boundScheduleIds
+            : []),
+          ...activeOrPaused.flatMap((m) => m.scheduleIds || []),
+        ].filter(Boolean),
+      ),
+    ];
+    return {
+      workerThreadId,
+      reviewerThreadId,
+      threadIds,
+      scheduleIds,
+      members: activeOrPaused.map((m) => ({
+        id: m.id,
+        role: m.role,
+        label: m.label,
+        threadId: m.threadId,
+        scheduleIds: m.scheduleIds,
+        status: m.status,
+      })),
+    };
   }
 
   reportActivity(runId, { id, role, model, state, work }) {
@@ -1212,28 +1413,14 @@ export class StudioEngine extends EventEmitter {
   async dispatchLiveTeamControl(run, action, extra = {}) {
     const webhookUrl =
       this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
-    if (
-      run.mode !== "live" ||
-      !webhookUrl ||
-      (run.options?.observer && !run.options.attachedThreadId)
-    )
-      return false;
-    const workerThreadId =
-      run.options?.attachedThreadId ||
-      run.nodes?.loops?.threads?.[0]?.threadId ||
-      null;
-    const reviewerThreadId =
-      run.nodes?.evaluator?.threads?.[0]?.threadId || null;
-    const scheduleIds = Array.isArray(run.options?.boundScheduleIds)
-      ? run.options.boundScheduleIds
-      : [];
+    if (run.mode !== "live" || !webhookUrl) return false;
+    const targets = this.collectTeamControlTargets(run);
+    if (!targets.threadIds.length && !targets.scheduleIds.length) return false;
     return this.postToStudioWebhook({
       action,
       runId: run.id,
       title: run.title,
-      workerThreadId,
-      reviewerThreadId,
-      scheduleIds,
+      ...targets,
       ...extra,
     });
   }
@@ -1261,6 +1448,7 @@ export class StudioEngine extends EventEmitter {
     run.lastTransition = stopReason
       ? `${stopReason.title} — awaiting alignment`
       : `Paused — ${reason}`;
+    this.reconcileTeamMembers(run, { targetStatus: "paused" });
 
     if (this.attachedMonitors.has(runId)) {
       clearInterval(this.attachedMonitors.get(runId));
@@ -1326,13 +1514,32 @@ export class StudioEngine extends EventEmitter {
     run.lastTransition = resumeNote
       ? `Resumed — ${resumeNote}`
       : "Team resumed from preserved checkpoint";
+    const reactivated = this.reconcileTeamMembers(run, {
+      targetStatus: "active",
+    });
     this.recordEvent(
       run,
       "team_resumed",
-      `Workflow resumed${resumeNote ? `: ${resumeNote}` : "."}`,
+      `Workflow resumed${resumeNote ? `: ${resumeNote}` : "."}${reactivated.length ? ` Activated ${reactivated.length} member(s).` : ""}`,
     );
 
     let liveDispatched = false;
+    if (resumeLive && run.mode === "live") {
+      try {
+        liveDispatched = await this.dispatchLiveTeamControl(
+          run,
+          "resume_team",
+          { resumeNote },
+        );
+      } catch (err) {
+        this.recordEvent(
+          run,
+          "live_resume_warn",
+          `Live resume webhook warning: ${err.message}`,
+        );
+      }
+    }
+
     const isAttachedLive =
       run.mode === "live" &&
       run.options?.attachedThreadId &&
@@ -1340,21 +1547,6 @@ export class StudioEngine extends EventEmitter {
       run.nodes?.[run.options.attachedNodeId]?.status === "running";
 
     if (isAttachedLive) {
-      if (resumeLive) {
-        try {
-          liveDispatched = await this.dispatchLiveTeamControl(
-            run,
-            "resume_team",
-            { resumeNote },
-          );
-        } catch (err) {
-          this.recordEvent(
-            run,
-            "live_resume_warn",
-            `Live resume webhook warning: ${err.message}`,
-          );
-        }
-      }
       this.saveRun(run);
       this.startAttachedMonitor(
         run.id,
@@ -1795,6 +1987,18 @@ export class StudioEngine extends EventEmitter {
       backlogCount: (run.backlog || []).length,
       openRisksCount: (run.risks || []).filter((r) => r.status !== "resolved")
         .length,
+      tasksWithoutCriteriaCount: (run.backlog || []).filter(
+        (b) =>
+          b.bucket !== "done" &&
+          b.bucket !== "deferred" &&
+          !(b.acceptanceCriteria || []).length,
+      ).length,
+      activeMembersCount: (run.teamMembers || []).filter(
+        (m) => m.status === "active",
+      ).length,
+      pausedMembersCount: (run.teamMembers || []).filter(
+        (m) => m.status === "paused",
+      ).length,
       activeThinkingCount: (run.thinkingThreads || []).filter(
         (t) => t.status === "running",
       ).length,
@@ -1912,6 +2116,7 @@ export class StudioEngine extends EventEmitter {
       traceability: [],
       backlog: [],
       risks: [],
+      teamMembers: [],
       thinkingThreads: [],
       healthStatus: "unknown",
       healthAudits: [],
@@ -2338,6 +2543,7 @@ export class StudioEngine extends EventEmitter {
         title: `Architecture Slice · ${run.title.slice(0, 36)}`,
         roleKey: "architect",
         prompt: buildArchitectPrompt({
+          run,
           contract: run.context.contract,
           previousRejection: run.context.previousRejection,
           maxSlices: prof.maxSlices,
@@ -2396,6 +2602,7 @@ export class StudioEngine extends EventEmitter {
             title: `Worker · ${slice.title}`,
             roleKey: "generator",
             prompt: buildGeneratorPrompt({
+              run,
               contract: run.context.contract,
               slice,
               critique: run.context.evaluatorCritique,
@@ -2503,6 +2710,7 @@ export class StudioEngine extends EventEmitter {
         title: `Review Rubric · ${run.title.slice(0, 34)}`,
         roleKey: "evaluator",
         prompt: buildEvaluatorPrompt({
+          run,
           contract: run.context.contract,
           gateManifest: run.context.gateManifest,
           config: this.config,
@@ -2621,6 +2829,7 @@ export class StudioEngine extends EventEmitter {
           title: `Delivery · ${run.title.slice(0, 34)}`,
           roleKey: "delivery",
           prompt: buildDeliveryPrompt({
+            run,
             contract: run.context.contract,
             winnerSlice,
             evaluatorVerdict: run.context.evaluatorVerdict,

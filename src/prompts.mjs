@@ -7,6 +7,52 @@ function combinedInvariants(config, template) {
   return [...new Set([...base, ...custom])];
 }
 
+function formatBoardSnapshot(run) {
+  if (!run) return "";
+  const activeTasks = (run.backlog || [])
+    .filter((b) => b.bucket === "active" || b.bucket === "next")
+    .map((b) => ({
+      id: b.id,
+      bucket: b.bucket,
+      title: b.title,
+      owner: b.owner,
+      criteria: (b.acceptanceCriteria || []).map((c) => ({
+        id: c.id,
+        status: c.status,
+        text: c.text,
+        evidence: c.evidence || "",
+      })),
+    }));
+  const criteriaMatrix = (run.traceability || []).map((t) => ({
+    title: t.title,
+    status: t.status,
+    check: t.check,
+  }));
+  const openRisks = (run.risks || [])
+    .filter((r) => r.status !== "resolved")
+    .map((r) => ({
+      id: r.id,
+      severity: r.severity,
+      status: r.status,
+      title: r.title,
+      owner: r.owner,
+      linkedTaskId: r.linkedTaskId || null,
+    }));
+  if (!activeTasks.length && !criteriaMatrix.length && !openRisks.length) {
+    return run.id
+      ? `\nSTUDIO BOARD (runId: "${run.id}"):\n- Keep tasks, acceptance criteria, risks, and status current via Studio MCP tools (\`studio_update_backlog\`, \`studio_update_risk\`, \`studio_link_thread\`, \`studio_activity\`).`
+      : "";
+  }
+  return [
+    ``,
+    `STUDIO BOARD (runId: "${run.id}"):`,
+    JSON.stringify({ activeTasks, criteriaMatrix, openRisks }, null, 2),
+    `BOARD DISCIPLINE:`,
+    `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
+    `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
+  ].join("\n");
+}
+
 export function buildDesignMemoPrompt({
   topic,
   milestoneGoal,
@@ -57,6 +103,7 @@ export function buildContractPrompt({
 }
 
 export function buildArchitectPrompt({
+  run = null,
   contract,
   previousRejection,
   maxSlices = 1,
@@ -72,16 +119,18 @@ export function buildArchitectPrompt({
     previousRejection
       ? `\nPREVIOUS APPROACH WAS REJECTED BY EVALUATOR — DO NOT TWEAK CONSTANTS ON THE SAME PATH:\n${JSON.stringify(previousRejection, null, 2)}`
       : ``,
+    formatBoardSnapshot(run),
     ``,
     `INSTRUCTIONS:`,
     `- Inspect relevant architecture notes (${config.harness?.notesFile || "docs/DESIGN_NOTES.md"}) and directly related files.`,
     `- Identify what to keep, what to simplify or retire, and any design/runtime contradictions.`,
-    `- Propose at most ${maxSlices} reversible slice(s) (prefer 1 clean slice unless competing hypotheses truly require comparison).`,
+    `- Propose at most ${maxSlices} reversible slice(s) (prefer 1 clean slice unless competing hypotheses truly require comparison) with concrete, falsifiable acceptance criteria.`,
     `- Return ONLY compact JSON matching the required outputSchema.`,
   ].join("\n");
 }
 
 export function buildGeneratorPrompt({
+  run = null,
   contract,
   slice,
   critique,
@@ -109,17 +158,20 @@ export function buildGeneratorPrompt({
     critique
       ? `\nINDEPENDENT REVIEWER CRITIQUE (REVISE):\n${JSON.stringify(critique, null, 2)}`
       : ``,
+    formatBoardSnapshot(run),
     ``,
     `INSTRUCTIONS:`,
     `- Implement ONLY this slice cleanly and reversibly with targeted reads.`,
     `- Verify locally using: ${verifyCmd}`,
     `- Compare matched controls on identical baselines and commit your candidate change on this branch.`,
+    `- Update relevant task criteria with observed evidence and surface any newly discovered risks on the Studio board.`,
     `- Do NOT self-certify final acceptance; the Automated Harness and Reviewer evaluate it.`,
     `- Return ONLY compact JSON matching the required outputSchema.`,
   ].join("\n");
 }
 
 export function buildEvaluatorPrompt({
+  run = null,
   contract,
   gateManifest,
   config,
@@ -138,6 +190,7 @@ export function buildEvaluatorPrompt({
     ``,
     `AUTOMATED HARNESS CHECKPOINT MANIFEST:`,
     JSON.stringify(gateManifest, null, 2),
+    formatBoardSnapshot(run),
     ``,
     `RUBRIC (1-5 each):`,
     ...(rubricLines.length
@@ -145,6 +198,7 @@ export function buildEvaluatorPrompt({
       : ["- quality: overall clarity, correctness, and simplicity."]),
     ``,
     `DECISION RULES:`,
+    `- Verify claims against the active tasks, acceptance criteria, and open risks on the Studio board.`,
     `- Return PASS only if every invariant holds, matched controls support the expected direction, and no critical regression exists.`,
     `- Return REVISE with one targeted fix and the fastest useful next check if the approach is sound but needs adjustment.`,
     `- Return REJECT if the approach relies on hacks/overfitting or contradicts the architecture (triggers branch revert & replan).`,
@@ -154,6 +208,7 @@ export function buildEvaluatorPrompt({
 }
 
 export function buildDeliveryPrompt({
+  run = null,
   contract,
   winnerSlice,
   evaluatorVerdict,
@@ -171,11 +226,12 @@ export function buildDeliveryPrompt({
     ``,
     `WINNING SLICE & VERDICT:`,
     JSON.stringify({ winnerSlice, evaluatorVerdict, gateManifest }, null, 2),
+    formatBoardSnapshot(run),
     ``,
     `INSTRUCTIONS:`,
     `- Merge branch ${winnerSlice.branch} (${winnerSlice.commitSha}) cleanly into ${config.orchestrator?.baseBranch || "main"}.`,
     `- Build/package the deliverable artifact and run a clean startup smoke check.`,
-    `- Update ${config.harness?.progressFile || "PROGRESS.md"} concisely.`,
+    `- Update ${config.harness?.progressFile || "PROGRESS.md"} concisely and ensure completed task criteria and resolved risks are updated on the Studio board.`,
     `- Leave final ${reviewLabel} acceptance to the human lead. Provide exact verification/review instructions.`,
     `- Return ONLY JSON matching the required outputSchema.`,
   ].join("\n");
