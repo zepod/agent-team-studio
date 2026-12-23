@@ -312,8 +312,12 @@ function render() {
             ? btn("↺ Reopen", () => settleGoal(r, false), "flat", 'title="Reopen settled goal"')
             : btn("✓ Settle", () => settleGoal(r, true), "flat", 'title="Settle goal (hide from sidebar, keep for analysis)"')
         }</div>
- <div class="block" style="background:#1b2929"><h3>${esc(r.title)}${r.settled ? ' <small>(settled)</small>' : ""}</h3><p class="small">${esc(r.goal)}</p>
- ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven${criteriaSync ? ` · v${esc(criteriaSync.version)}${criteriaSync.inSync ? "" : " ⚠"}` : ""}</div>
+ ${pick(
+   `<b>${esc(r.title)}</b>${r.settled ? ' <small>(settled)</small>' : ""}<small style="display:block;margin-top:4px">${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven${criteriaSync ? ` · v${esc(criteriaSync.version)}${criteriaSync.inSync ? "" : " ⚠"}` : ""} · Details ›</small>`,
+   "goal",
+   "block",
+   'style="background:#1b2929"',
+ )}
  <hr>
  ${heading("Goal criteria", btn("+", () => criterion("goal"), "flat", 'aria-label="Add goal criterion"'))}
  ${
@@ -564,6 +568,35 @@ function inspect() {
       "<hr>" +
       reportFeed()
     );
+  if (kind === "goal") {
+    const contract = r.context?.contract || null;
+    const provenCount = r.traceability.filter((t) => t.status === "proven").length;
+    const riskCount = r.traceability.filter((t) => t.status === "risk").length;
+    const docs = criteriaSync?.sourceDocs || [];
+    return (
+      heading(
+        r.title,
+        `<div class="row">${link(mainThreadLink)}${
+          r.settled
+            ? btn("↺ Reopen", () => settleGoal(r, false), "flat")
+            : btn("✓ Settle", () => settleGoal(r, true), "flat")
+        }</div>`,
+      ) +
+      `<small>${esc(tpl.name)} · ${esc(r.profile)} · ${provenCount}/${r.traceability.length} proven${riskCount ? ` · ${riskCount} at risk` : ""}${criteriaSync ? ` · criteria v${esc(criteriaSync.version)}` : ""}</small>` +
+      `<p style="margin-top:12px;color:#e4ecf4">${esc(r.goal)}</p>` +
+      (docs.length
+        ? `<hr><h3>Linked design docs</h3>${docs.map((d) => `<p class="small">${esc(d.path)}</p>`).join("")}`
+        : "") +
+      (contract?.invariants?.length
+        ? `<hr><details open><summary>Invariants (${contract.invariants.length})</summary>${contract.invariants.map((x) => `<p class="small">• ${esc(x)}</p>`).join("")}</details>`
+        : "") +
+      (contract?.outOfScope?.length
+        ? `<details><summary>Out of scope (${contract.outOfScope.length})</summary>${contract.outOfScope.map((x) => `<p class="small">• ${esc(x)}</p>`).join("")}</details>`
+        : "") +
+      "<hr>" +
+      pick("← Back to Main thread", "thread", "block")
+    );
+  }
   if (kind === "search")
     return (
       heading("Find anything") +
@@ -954,6 +987,7 @@ function search(query = "") {
       ...Object.entries(spec).map(([k, s]) => [s.label, k]),
       ...r.backlog.map((x) => [x.title, "task:" + x.id]),
       ...r.traceability.map((x, i) => [x.title, "criterion:" + i]),
+      ["Goal details", "goal"],
       ["Risk register", "risks"],
       ["Main thread", "thread"],
       ["Stop conditions", "guard"],
