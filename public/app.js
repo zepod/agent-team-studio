@@ -174,6 +174,7 @@ function render() {
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
  ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
  ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
+ ${waiting ? pick("Review now", "gate", "primary") : ""}
  ${btn(
    sleepState?.armed ? "☾ Sleep armed" : "☾ Sleep when done",
    toggleSleepWhenDone,
@@ -187,21 +188,6 @@ function render() {
     navLayer = "detail";
     load(e.target.value).catch(report);
   };
-  const reports = r.directorReports || [];
-  const latestRep =
-    reports.find((x) => x.author === "director") || reports[0] || null;
-  const directorMember = (r.teamMembers || []).find(
-    (m) => m.role === "director" && m.status !== "retired",
-  );
-  const mainThreadLink =
-    r.context?.controlThreadLink || directorMember?.link || null;
-  const mainThreadHref = toT3Href(mainThreadLink);
-  $("#now").innerHTML =
-    `<div class="now-copy grow"><div class="eyebrow mint">${r.paused ? "Paused" : waiting ? "Awaiting approval" : r.status === "completed" ? "Completed" : "Main thread"} · ${esc(tpl.name)}</div>
- <h1>${esc(latestRep?.headline || r.lastTransition || r.goal || "Waiting for director report")}</h1>
- <small>${esc([latestRep ? time(latestRep.at) : "", latestRep?.model || directorMember?.model || spec.director?.model || "", reports.length ? `${reports.length} report${reports.length === 1 ? "" : "s"}` : ""].filter(Boolean).join("  ·  "))}</small></div>
- <div class="now-actions">${mainThreadHref ? `<a href="${esc(mainThreadHref)}" rel="noreferrer" target="_blank">Open main thread ↗</a>` : ""}${mainThreadLink && cfg.orchestrator?.available ? btn("Sync", () => post("sync-reports")) : ""}
- ${pick("Main thread", "thread")}${waiting ? pick("Review now", "gate", "primary") : ""}</div>`;
   $("#goals").innerHTML =
     navLayer === "goals"
       ? `<div class="nav-layer-goals">${heading(
@@ -445,8 +431,8 @@ function reportFeed() {
   return (
     rows
       .map(
-        (x) =>
-          `<article class="event ${x.author === "user" ? "user" : "director"}"><h3>${esc(x.author === "user" ? "You" : spec.director?.label || "Director")}</h3><time>${time(x.at)}${x.model && x.author !== "user" ? " · " + esc(x.model) : ""}</time><p>${esc(x.text)}</p></article>`,
+        (x, i) =>
+          `<article class="event ${x.author === "user" ? "user" : "director"}${i === 0 ? " latest" : ""}"><div class="row" style="justify-content:space-between;gap:6px"><h3>${esc(x.author === "user" ? "You" : spec.director?.label || "Director")}</h3>${i === 0 ? '<span class="latest-pill">Latest</span>' : ""}</div><time>${time(x.at)}${x.model && x.author !== "user" ? " · " + esc(x.model) : ""}</time><p>${esc(x.text)}</p></article>`,
       )
       .join("") ||
     "<p class=\"small\">No short reports posted yet. The top-level model posts brief checkpoint updates in its main thread.</p>"
@@ -496,7 +482,7 @@ function inspect() {
     return (
       heading(
         kind === "pair" ? "Team channel" : "Main thread",
-        `<div class="row">${link(mainThreadLink)}${btn("+ Note", addReport, "flat", 'title="Add short report or note"')}</div>`,
+        `<div class="row">${link(mainThreadLink)}${mainThreadLink && cfg.orchestrator?.available ? btn("Sync", () => post("sync-reports"), "flat", 'title="Sync latest messages from main thread"') : ""}${btn("+ Note", addReport, "flat", 'title="Add short report or note"')}</div>`,
       ) +
       (kind === "pair"
         ? `<p>${esc(spec[id].label)} ↔ ${esc(spec[other].label)}</p>`

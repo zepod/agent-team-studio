@@ -507,6 +507,38 @@ progress {
 .event.user:before {
   background: var(--blue);
 }
+.event.latest {
+  margin: 0 -8px 16px -4px;
+  padding: 12px 14px 14px 16px;
+  border-left: 3px solid var(--mint);
+  border-radius: 0 10px 10px 0;
+  background: linear-gradient(120deg, rgba(120, 225, 190, 0.12), rgba(28, 34, 43, 0.72));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+.event.latest.user {
+  border-left-color: var(--blue);
+  background: linear-gradient(120deg, rgba(142, 184, 255, 0.12), rgba(28, 34, 43, 0.72));
+}
+.event.latest:before {
+  left: -5.5px;
+  top: 16px;
+  width: 8px;
+  height: 8px;
+  box-shadow: 0 0 0 4px rgba(120, 225, 190, 0.18);
+}
+.event.latest p {
+  color: #f2f7fb;
+}
+.latest-pill {
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: #08251c;
+  background: var(--mint);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
 .event p {
   margin: 5px 0 0;
   color: #d9e1eb;
