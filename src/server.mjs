@@ -161,7 +161,7 @@ function renderLoginPage(errorMsg = "") {
 
 export function createServer({
   port = Number(process.env.PORT || 4321),
-  host = "127.0.0.1",
+  host = process.env.HOST || "127.0.0.1",
   runsDir = RUNS_DIR,
   templatesDir = TEMPLATES_DIR,
   configPath = null,
@@ -193,6 +193,26 @@ export function createServer({
     port,
     onChange: (st) => broadcast("remote:update", st),
   });
+
+  const getRemoteStatus = (isLocal) => {
+    const token = getToken();
+    const staticUrl = (process.env.STUDIO_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+    if (staticUrl && tunnel.state.status !== "running") {
+      return {
+        enabled: true,
+        status: "running",
+        permanent: true,
+        publicUrl: staticUrl,
+        hostname: new URL(staticUrl).host,
+        tokenConfigured: Boolean(token),
+        ...(isLocal && token
+          ? { magicUrl: `${staticUrl}/?token=${encodeURIComponent(token)}` }
+          : {}),
+        error: null,
+      };
+    }
+    return tunnel.getStatus({ includeMagic: isLocal, token });
+  };
 
   function isHostAllowed(authority, actualPort) {
     if (!authority) return { ok: false, isLocal: false };
@@ -395,10 +415,7 @@ export function createServer({
           teamSpecsByTemplate,
           orchestrator: getOrchestratorStatus(),
           sleepWhenDone: engine.getSleepWhenDone(),
-          remote: tunnel.getStatus({
-            includeMagic: hostCheck.isLocal,
-            token: getToken(),
-          }),
+          remote: getRemoteStatus(hostCheck.isLocal),
           workspaceLock: engine.workspaceLock.status(),
         });
       }
@@ -409,10 +426,7 @@ export function createServer({
 
       if (req.method === "GET" && pathname === "/api/remote") {
         return sendJson(res, 200, {
-          remote: tunnel.getStatus({
-            includeMagic: hostCheck.isLocal,
-            token: getToken(),
-          }),
+          remote: getRemoteStatus(hostCheck.isLocal),
         });
       }
 
