@@ -1,7 +1,7 @@
 {
   "id": "game-dev",
-  "name": "Game Development Studio",
-  "badge": "Default",
+  "name": "Game Development Studio (Legacy 6-Role)",
+  "badge": "Game Dev",
   "tagline": "Creative Director, Thinking Partners, Consolidator & Reviewer, Implementation Worker, Automated Harness, and on-request Team Health Auditor.",
   "humanReviewLabel": "Playtest",
   "humanReviewAction": "Freeze for Playtest",

@@ -51,6 +51,14 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".txt": "text/plain; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
 };
 
 function sendJson(res, status, data) {
@@ -403,7 +411,7 @@ export function createServer({
         const defTpl = resolveTemplate(
           templates,
           config.defaultTemplate,
-          "game-dev",
+          "focused-team",
         );
         return sendJson(res, 200, {
           config: {
@@ -474,7 +482,7 @@ export function createServer({
       if (req.method === "POST" && pathname === "/api/runs/demo") {
         const body = await readBody(req);
         const run = engine.createDemoRun(
-          body.templateId || config.defaultTemplate || "game-dev",
+          body.templateId || config.defaultTemplate || "focused-team",
         );
         return sendJson(res, 201, { run });
       }
@@ -498,7 +506,7 @@ export function createServer({
           title: body.title,
           goal: body.goal,
           designQuestions: body.designQuestions,
-          templateId: body.templateId || config.defaultTemplate || "game-dev",
+          templateId: body.templateId || config.defaultTemplate || "focused-team",
           mode,
           profile: body.profile || config.defaultProfile || "lean",
           options: body.options || {},
@@ -520,12 +528,53 @@ export function createServer({
         if (req.method === "GET" && !sub) {
           return sendJson(res, 200, {
             run,
+            stageProgress: engine.getStageProgress(run),
             criteriaSync: engine.checkCriteriaSync(run),
             teamAlignment: engine.validateTeamAlignment(run),
             userAction: engine.getUserActionState(run),
             stopGuard: engine.getStopGuardMetrics(run),
             workspaceLock: engine.workspaceLock.status(),
           });
+        }
+
+        if (req.method === "GET" && sub === "brief") {
+          return sendJson(res, 200, engine.generateTeamBrief(runId));
+        }
+
+        if (req.method === "GET" && sub === "artifact") {
+          const requested = url.searchParams.get("path") || "";
+          const safePath = engine.resolveSafeArtifactPath(run, requested);
+          if (!safePath) {
+            return sendJson(res, 404, {
+              error: "Artifact not found or outside allowed workspace paths",
+            });
+          }
+          const ext = path.extname(safePath).toLowerCase();
+          res.writeHead(200, {
+            "Content-Type": MIME[ext] || "application/octet-stream",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+          fs.createReadStream(safePath).pipe(res);
+          return;
+        }
+
+        if (req.method === "POST" && sub === "critic-verdict") {
+          const body = await readBody(req);
+          const out = await engine.recordCriticVerdict(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "pivot") {
+          const body = await readBody(req);
+          const out = await engine.pivotApproach(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "POST" && sub === "stage") {
+          const body = await readBody(req);
+          const out = engine.advanceStage(runId, body);
+          return sendJson(res, 200, { ok: true, ...out });
         }
 
         if (req.method === "DELETE" && !sub) {

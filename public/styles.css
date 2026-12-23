@@ -323,6 +323,109 @@ hr {
   margin: 0 0 14px;
   max-width: 72ch;
 }
+.stage-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 20px;
+}
+.stage-pill {
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #14181e;
+}
+.stage-pill.st-active {
+  border-color: rgba(120, 225, 190, 0.55);
+  background: linear-gradient(120deg, rgba(120, 225, 190, 0.11), #14181e 72%);
+}
+.stage-pill.st-done {
+  border-color: rgba(120, 225, 190, 0.35);
+  background: rgba(120, 225, 190, 0.06);
+}
+.stage-pill.st-locked {
+  opacity: 0.65;
+  border-style: dashed;
+}
+.stage-pill b {
+  font-size: 13px;
+}
+.stage-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  background: #232b36;
+  color: var(--muted);
+  vertical-align: middle;
+}
+.stage-tag.st-core {
+  background: rgba(120, 225, 190, 0.16);
+  color: var(--mint);
+}
+.stage-tag.st-reliability {
+  background: rgba(142, 184, 255, 0.16);
+  color: var(--blue);
+}
+.stage-tag.st-polish {
+  background: rgba(247, 189, 120, 0.16);
+  color: var(--amber);
+}
+.critic-box {
+  margin: 12px 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #303a48;
+  background: #171d26;
+}
+.critic-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.artifact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+.artifact-card {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #10141a;
+}
+.artifact-card a {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.artifact-card img {
+  display: block;
+  width: 100%;
+  height: 92px;
+  object-fit: cover;
+}
+.artifact-card figcaption {
+  padding: 4px 7px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.artifact-link {
+  display: inline-block;
+  font-size: 12px;
+  padding: 6px 9px;
+}
 .board {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -382,6 +485,10 @@ progress {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 40px 13%;
   isolation: isolate;
+}
+.map.map-4 {
+  gap: 44px 15%;
+  padding: 26px;
 }
 .map svg.map-wires {
   position: absolute;
@@ -646,52 +753,10 @@ main {
   container-type: inline-size;
 }
 @container (max-width:680px) {
-  .user-action-hero {
-  margin: 0 0 20px;
-  padding: 18px 20px;
-  border-radius: 13px;
-  border: 1.5px solid rgba(247, 189, 120, 0.72);
-  background: linear-gradient(120deg, rgba(247, 189, 120, 0.16), rgba(255, 151, 153, 0.08) 60%, rgba(21, 25, 31, 0.92));
-  box-shadow: 0 8px 28px rgba(247, 189, 120, 0.14);
-}
-.user-action-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 6px;
-}
-.user-action-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 1.1px;
-  color: var(--amber);
-}
-.beacon-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--amber);
-  box-shadow: 0 0 0 5px rgba(247, 189, 120, 0.25);
-  animation: pulse 1.5s infinite;
-  display: inline-block;
-}
-.user-action-hero h2 {
-  font-size: 20px;
-  line-height: 1.3;
-  color: #fff5e6;
-  margin: 0 0 8px;
-}
-.user-action-hero p {
-  color: #e9dfd0;
-  margin: 0 0 14px;
-  max-width: 72ch;
-}
-.board {
+  .stage-strip {
+    grid-template-columns: 1fr;
+  }
+  .board {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .map {

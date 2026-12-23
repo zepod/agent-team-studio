@@ -11,6 +11,7 @@ let cfg,
   spec,
   tpl,
   guard,
+  stageProgress,
   criteriaSync,
   teamAlignment,
   userAction = null,
@@ -120,6 +121,7 @@ async function load(id = r?.id) {
   list = runs;
   r = data.run;
   guard = data.stopGuard;
+  stageProgress = data.stageProgress || null;
   criteriaSync = data.criteriaSync || null;
   teamAlignment = data.teamAlignment || null;
   userAction = data.userAction || null;
@@ -241,14 +243,16 @@ function render() {
     : activeGoals.length
       ? activeGoals
       : list;
+  const hasAuditorRole = Boolean(spec?.auditor);
   $("#bar").innerHTML = `<select aria-label="Workspace run" id="runs">${options(
     dropdownRuns.map((x) => [x.id, x.settled ? `${x.title} (settled)` : x.title]),
     r.id,
   )}</select>
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
- ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), "auditor", esc(r.healthStatus))}
+ ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), hasAuditorRole ? "auditor" : "consolidator", esc(r.healthStatus))}
+ ${btn("Team brief", openBriefModal)}
  ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
- ${needsUser ? (userAction.ctaTarget === "resume" ? btn("⚠ " + esc(userAction.ctaLabel), () => post("resume"), "primary") : pick("⚠ " + esc(userAction.ctaLabel), userAction.ctaTarget, "primary")) : ""}
+ ${needsUser ? (userAction.ctaTarget === "resume" ? btn("⚠ " + esc(userAction.ctaLabel), () => post("resume"), "primary") : userAction.ctaTarget === "pivot" ? btn("⚠ " + esc(userAction.ctaLabel), openPivotModal, "primary") : pick("⚠ " + esc(userAction.ctaLabel), userAction.ctaTarget, "primary")) : ""}
  ${btn(
    sleepState?.armed ? "☾ Sleep armed" : "☾ Sleep when done",
    toggleSleepWhenDone,
@@ -363,33 +367,73 @@ function render() {
       "criteria_director_desync",
       "criteria_source_doc_drift",
       "missing_goal_criteria",
+      "premature_interface_work",
+      "wip_limit_exceeded",
+      "unexpected_polling_schedule",
     ].includes(i.code),
   );
   const userActionHero = needsUser
     ? `<section class="user-action-hero" role="status" aria-live="assertive"><div class="user-action-top"><span class="user-action-eyebrow"><span class="beacon-dot" aria-hidden="true"></span>Waiting for you</span><small>${esc(r.title)}</small></div><h2>${esc(userAction.headline)}</h2><p>${esc(userAction.detail)}</p><div class="row">${
         userAction.ctaTarget === "resume"
           ? btn(esc(userAction.ctaLabel), () => post("resume"), "primary")
-          : pick(esc(userAction.ctaLabel), userAction.ctaTarget, "primary")
+          : userAction.ctaTarget === "pivot"
+            ? btn(esc(userAction.ctaLabel), openPivotModal, "primary")
+            : pick(esc(userAction.ctaLabel), userAction.ctaTarget, "primary")
       }${
         userAction.criterionId
           ? btn("Solve in T3 ↗", () => solveInT3({ criterionId: userAction.criterionId }))
           : ""
-      }${r.paused ? btn("Resume team", () => post("resume")) : ""}</div></section>`
+      }${r.paused ? btn(userAction.kind === "pivot_required" ? "Continue patching (Resume)" : "Resume team", () => post("resume")) : ""}</div></section>`
+    : "";
+  const stageStripHtml = stageProgress?.stages?.length
+    ? `<section class="stage-strip" aria-label="Stage progression">${stageProgress.stages
+        .map((st) => {
+          const isCurrent = stageProgress.currentStage === st.id;
+          const cls = st.completed
+            ? "done"
+            : isCurrent
+              ? "active"
+              : st.unlocked
+                ? "unlocked"
+                : "locked";
+          const badge = st.completed
+            ? "✓ Proven"
+            : !st.unlocked
+              ? "🔒 Locked"
+              : isCurrent
+                ? "● Active Stage"
+                : "Unlocked";
+          const meta = st.goalTotal
+            ? `${st.goalProven}/${st.goalTotal} core goals`
+            : `${st.taskDone}/${st.taskTotal} tasks`;
+          return `<div class="stage-pill st-${cls}"><div class="row" style="justify-content:space-between;gap:6px"><b>${esc(st.label)}</b><small>${esc(badge)}</small></div><div class="row" style="justify-content:space-between;gap:6px;margin-top:4px"><small>${esc(meta)}</small>${
+            !st.unlocked
+              ? btn(
+                  "Unlock",
+                  () => unlockStage(st.id),
+                  "flat",
+                  'style="padding:2px 6px;font-size:11px" title="Unlock stage (Human Lead override if earlier criteria are unproven)"',
+                )
+              : ""
+          }</div></div>`;
+        })
+        .join("")}</section>`
     : "";
   $("#stage").innerHTML =
     userActionHero +
+    stageStripHtml +
     (r.paused && !needsUser
       ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
       : "") +
     (criteriaIssues.length
-      ? `<div class="warn" style="padding:10px 12px;border:1px solid var(--amber);border-radius:8px;margin-bottom:12px"><b>Criteria sync alert</b>${criteriaIssues.map((i) => `<p class="small" style="margin:4px 0">${esc(i.message)}</p>`).join("")}<div class="row" style="margin-top:6px">${criteriaSync?.pendingDirectorSync || criteriaSync?.driftedDocs?.length ? btn("Mark synced & ack v" + esc(criteriaSync?.version ?? 0), () => post("criteria-ack", { actor: "user", refreshSourceDocs: true })) : ""}${criteriaIssues.some((i) => i.code === "missing_goal_criteria") ? btn("+ Add goal criterion", () => criterion("goal")) : ""}</div></div>`
+      ? `<div class="warn" style="padding:10px 12px;border:1px solid var(--amber);border-radius:8px;margin-bottom:12px"><b>Orchestration &amp; Stage Alerts</b>${criteriaIssues.map((i) => `<p class="small" style="margin:4px 0">${esc(i.message)}</p>`).join("")}<div class="row" style="margin-top:6px">${criteriaSync?.pendingDirectorSync || criteriaSync?.driftedDocs?.length ? btn("Mark synced & ack v" + esc(criteriaSync?.version ?? 0), () => post("criteria-ack", { actor: "user", refreshSourceDocs: true })) : ""}${criteriaIssues.some((i) => i.code === "missing_goal_criteria") ? btn("+ Add goal criterion", () => criterion("goal")) : ""}</div></div>`
       : "") +
     (r.status === "failed"
       ? `<p class="failed">${esc(r.nodes[r.currentNode]?.error || "Execution failed")}</p>`
       : "") +
     heading(
       "Team",
-      `<div class="row">${needsUser ? '<small class="dot warn">waiting for you</small>' : stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}</div>`,
+      `<div class="row">${needsUser ? '<small class="dot warn">waiting for you</small>' : stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}${btn("Pivot / Start Fresh", openPivotModal, "flat", 'title="Archive current approach and start clean Stage 1 prototype"')}</div>`,
     ) +
     renderTeamMap() +
     heading("Roadmap") +
@@ -402,7 +446,7 @@ function render() {
      const checks = b.acceptanceCriteria || [],
        pass = checks.filter((c) => c.status === "passed").length;
      return pick(
-       `<span>${esc(b.title)}</span><small>${esc(b.owner)}<b class="${checks.some((c) => c.status === "failed") ? "failed" : "mint"}">${checks.length ? pass + " / " + checks.length : ""}</b></small>${checks.length ? `<progress value="${pass}" max="${checks.length}"></progress>` : ""}`,
+       `<span>${b.phase ? `<small class="stage-tag st-${esc(b.phase)}">${esc(b.phase)}</small> ` : ""}${esc(b.title)}</span><small>${esc(b.owner)}<b class="${checks.some((c) => c.status === "failed") ? "failed" : "mint"}">${checks.length ? pass + " / " + checks.length : ""}</b></small>${checks.length ? `<progress value="${pass}" max="${checks.length}"></progress>` : ""}`,
        "task:" + b.id,
        "block task",
        'draggable="true" data-id="' + esc(b.id) + '"',
@@ -451,21 +495,31 @@ function roleState(key) {
   return { state, statuses: activities, latest, members };
 }
 function renderTeamMap() {
-  const rs = Object.fromEntries(
-    ["director", "auditor", "thinking", "consolidator", "harness", "worker"].map(
-      (k) => [k, roleState(k)],
-    ),
-  );
-  const links = [
-    { a: "director", b: "auditor", x: 50, y: 16, d: "M 32 16 L 68 16" },
-    { a: "director", b: "thinking", x: 25, y: 33, d: "M 25 26 L 25 41" },
-    { a: "thinking", b: "consolidator", x: 50, y: 50, d: "M 32 50 L 68 50" },
-    { a: "auditor", b: "consolidator", x: 75, y: 33, d: "M 75 26 L 75 41" },
-    { a: "consolidator", b: "worker", x: 75, y: 67, d: "M 75 59 L 75 74" },
-    { a: "harness", b: "worker", x: 50, y: 84, d: "M 32 84 L 68 84" },
-  ];
+  const roleKeys =
+    Array.isArray(tpl?.roleOrder) && tpl.roleOrder.length
+      ? tpl.roleOrder.filter((k) => Boolean(spec?.[k]))
+      : ["director", "auditor", "thinking", "consolidator", "harness", "worker"].filter(
+          (k) => Boolean(spec?.[k]),
+        );
+  const isFourRole = roleKeys.length === 4;
+  const rs = Object.fromEntries(roleKeys.map((k) => [k, roleState(k)]));
+  const links = isFourRole
+    ? [
+        { a: "director", b: "consolidator", x: 50, y: 24, d: "M 32 24 L 68 24" },
+        { a: "director", b: "worker", x: 50, y: 50, d: "M 34 32 L 66 68" },
+        { a: "consolidator", b: "worker", x: 75, y: 50, d: "M 75 36 L 75 64" },
+        { a: "harness", b: "worker", x: 50, y: 76, d: "M 32 76 L 68 76" },
+      ]
+    : [
+        { a: "director", b: "auditor", x: 50, y: 16, d: "M 32 16 L 68 16" },
+        { a: "director", b: "thinking", x: 25, y: 33, d: "M 25 26 L 25 41" },
+        { a: "thinking", b: "consolidator", x: 50, y: 50, d: "M 32 50 L 68 50" },
+        { a: "auditor", b: "consolidator", x: 75, y: 33, d: "M 75 26 L 75 41" },
+        { a: "consolidator", b: "worker", x: 75, y: 67, d: "M 75 59 L 75 74" },
+        { a: "harness", b: "worker", x: 50, y: 84, d: "M 32 84 L 68 84" },
+      ];
   const wireClass = (a, b) => {
-    if (r.paused) return "";
+    if (r.paused || !rs[a] || !rs[b]) return "";
     const sa = rs[a].state,
       sb = rs[b].state;
     if (sa === "running" || sb === "running") return "active";
@@ -476,13 +530,14 @@ function renderTeamMap() {
       return "warn";
     return "";
   };
-  return `<div class="map"><svg class="map-wires" viewBox="0 0 100 100" preserveAspectRatio="none">${links
+  return `<div class="map${isFourRole ? " map-4" : ""}"><svg class="map-wires" viewBox="0 0 100 100" preserveAspectRatio="none">${links
     .map(
       (l) =>
         `<path class="wire ${wireClass(l.a, l.b)}" d="${l.d}" vector-effect="non-scaling-stroke"/>`,
     )
-    .join("")}</svg>${["director", "auditor", "thinking", "consolidator", "harness", "worker"].map((k) => roleCard(k, rs[k])).join("")}
+    .join("")}</svg>${roleKeys.map((k) => roleCard(k, rs[k])).join("")}
  ${links
+   .filter((l) => spec?.[l.a] && spec?.[l.b])
    .map((l) => {
      const wc = wireClass(l.a, l.b);
      return pick(
@@ -493,6 +548,18 @@ function renderTeamMap() {
      );
    })
    .join("")}</div>`;
+}
+function renderArtifacts(artifacts) {
+  if (!Array.isArray(artifacts) || !artifacts.length) return "";
+  return `<div class="artifact-grid">${artifacts
+    .map((a) => {
+      const href = `/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent(a.path)}`;
+      if (a.kind === "image") {
+        return `<figure class="artifact-card"><a href="${esc(href)}" target="_blank" rel="noreferrer"><img src="${esc(href)}" alt="${esc(a.label || a.path)}" loading="lazy" /></a><figcaption>${esc(a.label || a.path)}</figcaption></figure>`;
+      }
+      return `<a class="artifact-link" href="${esc(href)}" target="_blank" rel="noreferrer">📄 ${esc(a.label || a.path)}</a>`;
+    })
+    .join("")}</div>`;
 }
 function roleCard(key, info = roleState(key)) {
   const member = spec[key],
@@ -754,7 +821,7 @@ function inspect() {
         : "";
     return (
       heading(c.title) +
-      `<small>${tier === "goal" ? "High-level goal outcome" : "Milestone / task check"}</small>` +
+      `<small>${tier === "goal" ? "High-level goal outcome" : "Milestone / task check"}${c.phase ? ` · Stage: ${esc(c.phase)}` : ""}</small>` +
       choices(
         { goal: "Goal outcome", milestone: "Milestone check" },
         tier,
@@ -762,10 +829,27 @@ function inspect() {
       ) +
       riskBox +
       `<p>${esc(c.rule)}</p><h3>Success check</h3><p>${esc(c.check)}</p>` +
+      (c.falsifier
+        ? `<h3>Falsifier (degenerate failure to rule out)</h3><p class="warn">${esc(c.falsifier)}</p>`
+        : `<p class="small warn">No falsifier defined yet — add one so loose metrics cannot pass a broken system.</p>`) +
+      (c.evidence
+        ? `<h3>Observed evidence</h3><p class="mint">${esc(c.evidence)}</p>`
+        : "") +
+      renderArtifacts(c.artifacts) +
       choices(
         { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
         c.status,
-        (status) => post("link-thread", { ...c, tier, status }),
+        (status) => {
+          if (status === "proven" && tier === "goal" && (!c.evidence || !c.falsifier)) {
+            return ask(
+              "Verify goal criterion",
+              field("evidence", "Observed whole-artifact / trajectory evidence") +
+                (!c.falsifier ? field("falsifier", "Falsifier ruled out") : ""),
+              (d) => post("link-thread", { ...c, tier, status, ...d }),
+            );
+          }
+          return post("link-thread", { ...c, tier, status });
+        },
       ) +
       "<hr>" +
       link(c.link)
@@ -813,20 +897,24 @@ function inspect() {
   const s = spec[kind];
   if (!s) return "";
   const audit = r.healthAudits.at(-1);
+  const latestCritic = (r.criticReviews || []).at(-1);
   const memberLinks = (r.teamMembers || [])
     .filter((m) => m.role === kind && m.status !== "retired" && m.link)
     .map((m) => link(m.link));
-  const stepLinks = steps[kind]
-    .flatMap((k) => r.nodes[k].threads)
+  const stepLinks = (steps[kind] || [])
+    .flatMap((k) => r.nodes[k]?.threads || [])
     .map((t) => link(t.link));
   const threadLinks = [...new Set([...memberLinks, ...stepLinks])].filter(Boolean);
   const roleFacts = Object.values(r.activity || {}).filter((a) => a.role === kind);
   return (
     heading(s.label) +
     `<p>${esc(s.summary)}</p><small>${esc(s.model)} · ${esc(s.effort)}</small>` +
-    (kind === "auditor"
+    (kind === "consolidator" && latestCritic
+      ? `<div class="critic-box"><div class="row" style="justify-content:space-between"><b>Latest Critic Verdict: <span class="${latestCritic.verdict === "PASS" ? "mint" : latestCritic.verdict === "REVISE" ? "warn" : "failed"}">${esc(latestCritic.verdict)}</span></b><small>${time(latestCritic.at)}</small></div><div class="critic-badges"><span class="${latestCritic.wholeArtifactInspected ? "mint" : "failed"}">${latestCritic.wholeArtifactInspected ? "✓" : "✗"} Whole artifact</span><span class="${latestCritic.trajectoryVerified ? "mint" : "failed"}">${latestCritic.trajectoryVerified ? "✓" : "✗"} Trajectory</span><span class="${!latestCritic.proxyGamingDetected ? "mint" : "failed"}">${!latestCritic.proxyGamingDetected ? "✓" : "✗"} No gaming</span><span class="${latestCritic.foundationViable ? "mint" : "failed"}">${latestCritic.foundationViable ? "✓" : "✗"} Foundation viable</span></div>${latestCritic.downgradeNote ? `<p class="small warn">${esc(latestCritic.downgradeNote)}</p>` : ""}${latestCritic.rubricAuditNote ? `<p class="small">${esc(latestCritic.rubricAuditNote)}</p>` : ""}${latestCritic.targetedFix ? `<p class="small"><b>Next fix:</b> ${esc(latestCritic.targetedFix)}</p>` : ""}${renderArtifacts(latestCritic.artifacts)}</div>`
+      : "") +
+    (kind === "auditor" || (kind === "consolidator" && !spec.auditor)
       ? btn(
-          r.auditorRunning ? "Auditing…" : "Run audit now",
+          r.auditorRunning ? "Auditing…" : "Run health audit now",
           () => post("health-audit"),
           "block",
           r.auditorRunning ? "disabled" : "",
@@ -920,20 +1008,70 @@ function newRun() {
     ($("#custom").hidden = e.target.value === "demo");
 }
 function task(bucket) {
+  const defaultStage = stageProgress?.currentStage || "core";
   ask(
     "Add task",
     field("title", "Task") +
-      field("owner", "Owner (defaults to Worker)", true) +
+      `<label>Stage<select name="phase">${options(
+        [
+          ["core", "1 · Core Proof"],
+          ["reliability", "2 · Reliability & Edge Cases"],
+          ["polish", "3 · Interface & Delivery"],
+        ],
+        defaultStage,
+      )}</select></label>` +
+      field("owner", "Owner (defaults to Lead Builder)", true) +
       field("notes", "Notes", true) +
       field("check", "Acceptance check", true),
     (d) =>
       post("backlog", {
         ...d,
         bucket,
-        owner: d.owner || "Worker",
+        owner: d.owner || "Lead Builder",
         acceptanceCriteria: d.check ? [d.check] : [],
       }),
   );
+}
+function unlockStage(stage) {
+  ask(
+    `Unlock stage · ${stage}`,
+    `<p class="small">Unlocks Stage "${esc(stage)}" so tasks in this stage can be activated. Only override if you deliberately accept proceeding before earlier criteria are proven.</p>` +
+      field("reason", "Reason / decision note", true),
+    (d) => post("stage", { stage, reason: d.reason || "", force: true }),
+  );
+}
+function openPivotModal() {
+  ask(
+    "Foundation Pivot · Start Fresh Approach",
+    `<p class="small">Archives active &amp; up-next tasks as reference history, records lessons learned, resets patch counters, and starts a clean Stage 1 Core task.</p>` +
+      `<label>Lessons learned from prior attempt<textarea name="lessonsLearned" placeholder="What broke or proved structurally fragile?"></textarea></label>` +
+      `<label>Fresh hypothesis / clean model direction<textarea name="freshHypothesis" required placeholder="Smallest coherent first-principles model to test first…"></textarea></label>` +
+      field("resetTaskTitle", "First Stage 1 Core task", true) +
+      field("resetTaskCheck", "Whole-artifact / trajectory check", true),
+    (d) => post("pivot", { ...d, resume: true }),
+  );
+}
+async function openBriefModal() {
+  const brief = await api("runs/" + encodeURIComponent(r.id) + "/brief");
+  const d = $("dialog"),
+    form = $("form");
+  form.innerHTML =
+    heading(`Stage-Locked Team Brief · ${brief.stageLabel}`) +
+    `<p class="small">Copy these charters when launching Lead Builder or Independent Critic threads so every session stays stage-gated, WIP=1, and polling-free.</p>` +
+    `<h3>Lead Builder Charter</h3><textarea id="brief-builder" readonly style="min-height:140px;font-size:12px">${esc(brief.builderBrief)}</textarea>` +
+    `<div class="row" style="margin:6px 0 12px"><button type="button" class="primary" id="copy-builder">Copy Builder Brief</button></div>` +
+    `<h3>Independent Critic Charter</h3><textarea id="brief-critic" readonly style="min-height:140px;font-size:12px">${esc(brief.criticBrief)}</textarea>` +
+    `<div class="row" style="margin-top:6px"><button type="button" class="primary" id="copy-critic">Copy Critic Brief</button><button type="button" id="cancel">Close</button></div>`;
+  $("#cancel").onclick = () => d.close();
+  $("#copy-builder").onclick = async () => {
+    await navigator.clipboard.writeText(brief.builderBrief).catch(() => {});
+    notice("Copied Lead Builder brief.");
+  };
+  $("#copy-critic").onclick = async () => {
+    await navigator.clipboard.writeText(brief.criticBrief).catch(() => {});
+    notice("Copied Independent Critic brief.");
+  };
+  d.showModal();
 }
 function risk() {
   ask("New risk", field("title", "Risk") + field("detail", "Impact"), (d) =>
@@ -957,9 +1095,18 @@ function criterion(defaultTier = "goal") {
       ],
       defaultTier === "milestone" ? "milestone" : "goal",
     )}</select></label>` +
+      `<label>Stage<select name="phase">${options(
+        [
+          ["core", "1 · Core Proof"],
+          ["reliability", "2 · Reliability & Edge Cases"],
+          ["polish", "3 · Interface & Delivery"],
+        ],
+        stageProgress?.currentStage || "core",
+      )}</select></label>` +
       field("title", "Name") +
       field("rule", "Outcome or rule") +
-      field("check", "How to verify"),
+      field("check", "How to verify (whole artifact & trajectory)") +
+      field("falsifier", "Falsifier (what degenerate/frozen failure looks like)"),
     (d) => post("link-thread", { ...d, status: "open" }),
   );
 }

@@ -22,6 +22,7 @@ function setup(t) {
 }
 
 for (const templateId of [
+  "focused-team",
   "game-dev",
   "research-simulation",
   "software-engineering",
@@ -30,7 +31,7 @@ for (const templateId of [
     const { engine: e } = setup(t);
     const demo = e.createDemoRun(templateId);
     assert.equal(demo.templateId, templateId);
-    assert.equal(demo.backlog.length, 4);
+    assert.ok(demo.backlog.length >= 3);
     const r = e.createRun({ templateId, options: { fastDryRun: true } });
     await e.advance(r.id);
     assert.equal(r.currentNode, "gate_design");
@@ -355,16 +356,16 @@ test("criteria tiers, director desync, and source-doc drift are detected and cle
     goal: "Old goal",
     status: "running",
     paused: false,
-    boundScheduleIds: ["sched-coach-5m"],
     teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", scheduleIds: ["sched-coach-5m"], status: "active" },
-      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
+      { id: "critic", role: "consolidator", label: "Independent Critic", threadId: "t-cr", status: "active" },
     ],
     traceability: [
       { title: "Task-level check only", rule: "Count constants", check: "Diff check", status: "open" },
     ],
     backlog: [
-      { id: "t1", title: "Active task", bucket: "active", acceptanceCriteria: ["Pass"] },
+      { id: "t1", title: "Active task", bucket: "active", phase: "core", acceptanceCriteria: ["Pass"] },
     ],
   });
 
@@ -430,45 +431,46 @@ test("criteria tiers, director desync, and source-doc drift are detected and cle
   assert.equal(resynced.alignment.aligned, true);
 });
 
-test("default teamDefinition requires 5-minute continuous leadership coaching schedule", async (t) => {
+test("default teamDefinition is event-driven Focused Team (zero polling, WIP=1, Critic required)", async (t) => {
   const { engine: e } = setup(t);
   const r = e.importLiveRun({
-    id: "live-default-coaching",
-    title: "Continuous coaching default",
-    goal: "Leadership helps worker every 5 minutes",
+    id: "live-default-focused",
+    title: "Focused event-driven default",
+    goal: "Zero polling, clear Lead Builder + Independent Critic checkpoints",
     status: "running",
     paused: false,
+    boundScheduleIds: ["sched-legacy-5m"],
     teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
-      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+      { id: "director", role: "director", label: "Lead", threadId: "t-dir", status: "active" },
+      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
     ],
     backlog: [
-      { id: "t1", title: "Active task", bucket: "active", acceptanceCriteria: ["Pass check"] },
+      { id: "t1", title: "Active core task", bucket: "active", phase: "core", acceptanceCriteria: ["Pass check"] },
     ],
   });
 
-  assert.equal(r.teamDefinition.coordinationMode, "continuous-coaching");
-  assert.equal(r.teamDefinition.leadershipCheckInMinutes, 5);
-  assert.equal(r.teamDefinition.requireLeadershipSchedule, true);
+  assert.equal(r.teamDefinition.coordinationMode, "event-driven");
+  assert.equal(r.teamDefinition.leadershipCheckInMinutes, 0);
+  assert.equal(r.teamDefinition.requireLeadershipSchedule, false);
+  assert.equal(r.teamDefinition.allowPollingSchedules, false);
+  assert.equal(r.teamDefinition.maxActiveTasks, 1);
+  assert.equal(r.teamDefinition.maxPatchesWithoutCoreProgress, 2);
 
   const before = e.validateTeamAlignment(r);
   assert.equal(before.aligned, false);
-  assert.ok(before.issues.some((i) => i.code === "missing_leadership_schedule"));
+  assert.ok(before.issues.some((i) => i.code === "unexpected_polling_schedule"));
+  assert.ok(before.issues.some((i) => i.code === "missing_required_role" && i.role === "consolidator"));
 
   const reconciled = await e.reconcileTeam(r.id, {
+    pruneDisallowedSchedules: true,
     teamMembers: [
-      {
-        id: "director",
-        role: "director",
-        label: "Director",
-        threadId: "t-dir",
-        scheduleIds: ["sched-5m-coach"],
-        status: "active",
-      },
-      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
+      { id: "director", role: "director", label: "Lead", threadId: "t-dir", status: "active" },
+      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
+      { id: "critic", role: "consolidator", label: "Independent Critic", threadId: "t-cr", status: "active" },
     ],
   });
 
+  assert.deepEqual(reconciled.prunedSchedules, ["sched-legacy-5m"]);
   assert.equal(reconciled.alignment.aligned, true);
 });
 
@@ -768,4 +770,262 @@ test("orchestration guards enforce rubric separation, deduplication, falsifiers,
   assert.ok(!align2.issues.some((i) => i.code === "duplicate_criteria"));
   assert.ok(!align2.issues.some((i) => i.code === "goal_criteria_missing_falsifier"));
   assert.ok(!align2.issues.some((i) => i.code === "premature_interface_work"));
+});
+
+test("hard stage gates, WIP=1 limit, and proof-evidence locks prevent premature polish and unverified stamps", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-stage-hard-gates",
+    title: "Stage-gated forest prototype",
+    goal: "Prove a real multi-layered forest emerges before UI polish",
+    templateId: "focused-team",
+    status: "running",
+    paused: false,
+    traceability: [
+      {
+        id: "g-core",
+        tier: "goal",
+        phase: "core",
+        title: "Real multi-layered canopy emerges",
+        rule: "Trees grow above 18 m with pyramid edges and living turnover",
+        check: "Overhead captures at Year 80, 200, 400",
+        falsifier: "90%+ trees stunted below 8 m or spiderweb dirt roads",
+        status: "testing",
+      },
+      {
+        id: "g-rel",
+        tier: "goal",
+        phase: "reliability",
+        title: "Holds across 10 unseen seeds",
+        rule: "Core structure holds across ordinary seeds and ±25% shifts",
+        check: "10-seed sweep with trajectory checks",
+        falsifier: "Collapses to scrub or monoculture on ≥3/10 seeds",
+        status: "open",
+      },
+    ],
+    backlog: [
+      {
+        id: "t-core-1",
+        title: "Build minimal first-principles forest core",
+        bucket: "active",
+        phase: "core",
+        acceptanceCriteria: ["Overhead Year 80/200/400 renders real stands"],
+      },
+    ],
+  });
+
+  // 1. Stage 2/3 tasks are hard-blocked from activating while Stage 1 Core is unproven
+  assert.throws(
+    () =>
+      e.updateBacklogItem(r.id, {
+        title: "Polish two-click sapling transplant UI",
+        bucket: "active",
+        phase: "polish",
+      }),
+    /Stage gate blocked/i,
+  );
+  assert.throws(
+    () =>
+      e.updateBacklogItem(r.id, {
+        title: "Run 10-seed perturbation sweep",
+        bucket: "active",
+        phase: "reliability",
+      }),
+    /Stage gate blocked/i,
+  );
+
+  // 2. WIP = 1 blocks activating a second concurrent Stage 1 task
+  assert.throws(
+    () =>
+      e.updateBacklogItem(r.id, {
+        title: "Second simultaneous core experiment",
+        bucket: "active",
+        phase: "core",
+      }),
+    /WIP focus limit/i,
+  );
+
+  // 3. Builder/Worker cannot modify criteria via linkDesignThread either
+  assert.throws(
+    () =>
+      e.linkDesignThread(r.id, {
+        tier: "goal",
+        phase: "core",
+        title: "Real multi-layered canopy emerges",
+        rule: "Weakened rule",
+        check: "1 tree alive",
+        status: "proven",
+        updatedBy: "builder",
+      }),
+    /Rubric authorship separation/i,
+  );
+
+  // 4. Cannot mark a goal criterion proven without concrete observed evidence
+  await assert.rejects(
+    () =>
+      e.updateCriteria(r.id, {
+        criteria: [
+          {
+            id: "g-core",
+            tier: "goal",
+            phase: "core",
+            title: "Real multi-layered canopy emerges",
+            status: "proven",
+          },
+        ],
+        updatedBy: "critic",
+      }),
+    /Proof gate blocked/i,
+  );
+
+  // 5. Proving Stage 1 Core with concrete evidence unlocks Stage 2 Reliability
+  await e.updateCriteria(r.id, {
+    criteria: [
+      {
+        id: "g-core",
+        tier: "goal",
+        phase: "core",
+        title: "Real multi-layered canopy emerges",
+        status: "proven",
+        evidence: "Overhead Year 80->200->400 shows 38% canopy >18 m, pyramid edges, 48% open meadow.",
+        artifacts: [{ path: "captures/y400.png", label: "Year 400 Overhead", kind: "image" }],
+      },
+    ],
+    updatedBy: "critic",
+    acknowledgeByDirector: true,
+  });
+
+  const prog = e.getStageProgress(r);
+  assert.equal(prog.currentStage, "reliability");
+  assert.equal(prog.stages.find((s) => s.id === "reliability").unlocked, true);
+  assert.equal(prog.stages.find((s) => s.id === "polish").unlocked, false);
+
+  // Move Stage 1 task to done, then activating Stage 2 succeeds!
+  e.updateBacklogItem(r.id, { id: "t-core-1", title: "Build minimal first-principles forest core", bucket: "done" });
+  e.updateBacklogItem(r.id, {
+    title: "Run 10-seed perturbation sweep",
+    bucket: "active",
+    phase: "reliability",
+    acceptanceCriteria: ["8/10 unseen seeds keep real canopy & open meadows"],
+  });
+  assert.equal(r.backlog.filter((b) => b.bucket === "active").length, 1);
+  assert.equal(r.backlog.find((b) => b.bucket === "active").phase, "reliability");
+});
+
+test("Anti-Goodhart Critic gate downgrades fake PASS and Pivot Circuit Breaker stops patching", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-critic-pivot",
+    title: "Critic & Pivot guardrails",
+    goal: "Never pass uninspected proxy metrics or patch a rotten foundation forever",
+    templateId: "focused-team",
+    status: "running",
+    paused: false,
+    traceability: [
+      {
+        id: "g1",
+        tier: "goal",
+        phase: "core",
+        title: "Believable living forest",
+        rule: "Multi-layered woodland emerges",
+        check: "Overhead captures + trajectory",
+        falsifier: "Stunted scrub under 8 m",
+        status: "testing",
+      },
+    ],
+    backlog: [
+      { id: "t1", title: "Patch old woodland constants", bucket: "active", phase: "core", acceptanceCriteria: ["Check"] },
+      { id: "t2", title: "Follow-up tweak", bucket: "next", phase: "core", acceptanceCriteria: ["Check"] },
+    ],
+  });
+
+  // 1. Critic tries to PASS without inspecting whole artifact -> auto-downgraded to REVISE, patch count = 1
+  const v1 = await e.recordCriticVerdict(r.id, {
+    verdict: "PASS",
+    wholeArtifactInspected: false,
+    trajectoryVerified: true,
+    proxyGamingDetected: false,
+    foundationViable: true,
+    findings: ["Summary bench score was 10/10"],
+  });
+  assert.equal(v1.review.verdict, "REVISE");
+  assert.equal(v1.review.downgraded, true);
+  assert.equal(v1.pivotTriggered, false);
+  assert.equal(v1.patchesWithoutCoreProgress, 1);
+
+  // 2. Second non-progress cycle hits maxPatchesWithoutCoreProgress (2) -> auto-pauses with pivot_required!
+  const v2 = await e.recordCriticVerdict(r.id, {
+    verdict: "REVISE",
+    wholeArtifactInspected: true,
+    trajectoryVerified: true,
+    proxyGamingDetected: false,
+    foundationViable: true,
+    findings: ["Overhead capture still shows 94% trees under 8 m"],
+    targetedFix: "Consider rethinking grazer & wind model from scratch",
+  });
+  assert.equal(v2.pivotTriggered, true);
+  assert.equal(r.paused, true);
+  assert.equal(r.stopReason.kind, "pivot_required");
+  assert.equal(e.getUserActionState(r).kind, "pivot_required");
+
+  // 3. Human triggers clean Foundation Pivot -> archives old tasks, resets counter, opens Stage 1 Core task
+  const piv = await e.pivotApproach(r.id, {
+    lessonsLearned: "491-constant legacy model locked into scrub",
+    freshHypothesis: "Minimal 5-rule energy/light/wind/grazer forest core",
+    resetTaskTitle: "Prototype clean 5-rule forest core on 1 favorable valley",
+    resume: true,
+  });
+  assert.equal(piv.pivot.archivedTasks.length, 2);
+  assert.equal(r.counters.patchesWithoutCoreProgress, 0);
+  assert.equal(r.paused, false);
+  assert.equal(r.backlog.filter((b) => b.bucket === "active").length, 1);
+  assert.match(r.backlog.find((b) => b.bucket === "active").title, /Prototype clean 5-rule/);
+
+  // 4. generateTeamBrief produces stage-locked Builder & Critic briefs with falsifier & zero-polling rules
+  const brief = e.generateTeamBrief(r.id);
+  assert.equal(brief.currentStage, "core");
+  assert.match(brief.builderBrief, /Stunted scrub under 8 m/);
+  assert.match(brief.builderBrief, /ZERO polling/i);
+  assert.match(brief.criticBrief, /studio_critic_verdict/);
+  assert.match(brief.criticBrief, /PIVOT_RESET/);
+});
+
+test("artifact viewer endpoint serves workspace artifacts and blocks path traversal", async (t) => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-art-repo-"));
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-art-runs-"));
+  t.after(() => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(repoDir, "captures"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "captures", "y400.txt"), "Year 400 canopy 42%", "utf8");
+  const cfgPath = path.join(runsDir, "cfg.json");
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ ...loadWorkspaceConfig("config/workspace.json"), repoPath: repoDir }),
+    "utf8",
+  );
+
+  const { server, engine } = createServer({ runsDir, configPath: cfgPath });
+  const r = engine.createDemoRun("focused-team");
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + server.address().port;
+
+  const okRes = await fetch(
+    `${base}/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent("captures/y400.txt")}`,
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(await okRes.text(), "Year 400 canopy 42%");
+
+  const escapeRes = await fetch(
+    `${base}/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent("../../../../Windows/System32/drivers/etc/hosts")}`,
+  );
+  assert.equal(escapeRes.status, 404);
+
+  const briefRes = await fetch(`${base}/api/runs/${encodeURIComponent(r.id)}/brief`);
+  assert.equal(briefRes.status, 200);
+  const briefData = await briefRes.json();
+  assert.equal(briefData.templateId, "focused-team");
+
+  await new Promise((resolve) => server.close(resolve));
 });

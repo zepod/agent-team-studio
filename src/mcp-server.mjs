@@ -24,14 +24,14 @@ const TOOLS = [
   {
     name: "studio_start",
     description:
-      "Start a new Agent Team Studio goal run using a team template (default: game-dev).",
+      "Start a new Agent Team Studio goal run using a team template (default: focused-team).",
     inputSchema: {
       type: "object",
       properties: {
         templateId: {
           type: "string",
           description:
-            "Template ID from templates/ (e.g. game-dev, software-engineering, research-simulation).",
+            "Template ID from templates/ (default: focused-team; also game-dev, software-engineering, research-simulation).",
         },
         presetId: { type: "string" },
         title: { type: "string" },
@@ -195,13 +195,23 @@ const TOOLS = [
         },
         phase: {
           type: "string",
-          enum: ["core", "interface", "delivery"],
+          enum: ["core", "reliability", "polish", "interface", "delivery"],
           description:
-            "Use 'core' for foundational simulation/system tasks, 'interface' for UI/ergonomics, 'delivery' for packaging/playtest polish.",
+            "Stage gate: 'core' (Stage 1 · Prove the Core), 'reliability' (Stage 2 · Generalize & Stress-Test), 'polish' (Stage 3 · Interface & Delivery; 'interface'/'delivery' map to 'polish').",
         },
         owner: { type: "string" },
         sourceLink: { type: "string" },
         notes: { type: "string" },
+        overrideStageGate: {
+          type: "boolean",
+          description:
+            "Human Lead override to activate a later-stage task before earlier core criteria are proven.",
+        },
+        overrideWip: {
+          type: "boolean",
+          description:
+            "Explicit override to allow more than maxActiveTasks (default 1) active tasks simultaneously.",
+        },
         acceptanceCriteria: {
           type: "array",
           items: {
@@ -261,9 +271,31 @@ const TOOLS = [
           description:
             "Concrete degenerate, frozen, or gamed outcome that disproves this criterion.",
         },
+        evidence: {
+          type: "string",
+          description:
+            "Observed whole-artifact / lifecycle trajectory evidence required before marking a goal criterion 'proven'.",
+        },
+        artifacts: {
+          type: "array",
+          description:
+            "Visual screenshots, trajectory CSVs, or raw output files backing this criterion.",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              label: { type: "string" },
+              kind: {
+                type: "string",
+                enum: ["image", "data", "trajectory", "diff", "file"],
+              },
+            },
+            required: ["path"],
+          },
+        },
         phase: {
           type: "string",
-          enum: ["core", "interface", "delivery"],
+          enum: ["core", "reliability", "polish", "interface", "delivery"],
         },
         tier: { type: "string", enum: ["goal", "milestone"] },
         status: {
@@ -284,6 +316,7 @@ const TOOLS = [
         },
         updatedBy: { type: "string" },
         acknowledgeByDirector: { type: "boolean" },
+        overrideEvidence: { type: "boolean" },
       },
       required: ["title", "rule", "check"],
     },
@@ -319,9 +352,29 @@ const TOOLS = [
                 description:
                   "Concrete degenerate, frozen, or gamed failure mode that disproves this criterion.",
               },
+              evidence: {
+                type: "string",
+                description:
+                  "Concrete observed whole-artifact / lifecycle evidence (required before marking a goal criterion 'proven').",
+              },
+              artifacts: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    path: { type: "string" },
+                    label: { type: "string" },
+                    kind: {
+                      type: "string",
+                      enum: ["image", "data", "trajectory", "diff", "file"],
+                    },
+                  },
+                  required: ["path"],
+                },
+              },
               phase: {
                 type: "string",
-                enum: ["core", "interface", "delivery"],
+                enum: ["core", "reliability", "polish", "interface", "delivery"],
               },
               status: {
                 type: "string",
@@ -347,6 +400,7 @@ const TOOLS = [
         updatedBy: { type: "string" },
         acknowledgeByDirector: { type: "boolean" },
         notifyDirector: { type: "boolean" },
+        overrideEvidence: { type: "boolean" },
         summary: { type: "string" },
       },
     },
@@ -523,6 +577,98 @@ const TOOLS = [
     },
   },
   {
+    name: "studio_critic_verdict",
+    description:
+      "Record an Independent Critic checkpoint verdict (PASS / REVISE / REJECT / PIVOT_RESET) with mandatory whole-artifact inspection, trajectory verification, proxy-gaming audit, and foundation-viability check. Automatically downgrades fake PASSes and trips the Pivot Circuit Breaker when patching stalls.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        stage: {
+          type: "string",
+          enum: ["core", "reliability", "polish"],
+        },
+        verdict: {
+          type: "string",
+          enum: ["PASS", "REVISE", "REJECT", "PIVOT_RESET"],
+        },
+        wholeArtifactInspected: { type: "boolean" },
+        trajectoryVerified: { type: "boolean" },
+        proxyGamingDetected: { type: "boolean" },
+        foundationViable: { type: "boolean" },
+        rubricAuditNote: { type: "string" },
+        findings: { type: "array", items: { type: "string" } },
+        targetedFix: { type: "string" },
+        fastestNextCheck: { type: "string" },
+        artifacts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              label: { type: "string" },
+              kind: {
+                type: "string",
+                enum: ["image", "data", "trajectory", "diff", "file"],
+              },
+            },
+            required: ["path"],
+          },
+        },
+        model: { type: "string" },
+        threadId: { type: "string" },
+        link: { type: "string" },
+      },
+      required: [
+        "verdict",
+        "wholeArtifactInspected",
+        "trajectoryVerified",
+        "proxyGamingDetected",
+        "foundationViable",
+      ],
+    },
+  },
+  {
+    name: "studio_pivot",
+    description:
+      "Trigger a clean Foundation Pivot: archives current active/next tasks as benchmark history, records lessons learned, resets patch counters, and opens a clean-slate Stage 1 Core task.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        lessonsLearned: { type: "string" },
+        freshHypothesis: { type: "string" },
+        resetTaskTitle: { type: "string" },
+        resetTaskCheck: { type: "string" },
+        resume: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "studio_advance_stage",
+    description:
+      "Unlock the next sequential stage ('reliability' or 'polish') once earlier stage goal criteria are proven (or with Human Lead force: true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        stage: { type: "string", enum: ["reliability", "polish"] },
+        reason: { type: "string" },
+        force: { type: "boolean" },
+      },
+      required: ["stage"],
+    },
+  },
+  {
+    name: "studio_brief",
+    description:
+      "Generate crisp, stage-locked operating briefs for the Lead Builder and Independent Critic so every live session enforces Stage Gates, WIP=1, whole-artifact inspection, and zero polling.",
+    inputSchema: {
+      type: "object",
+      properties: { runId: { type: "string" } },
+    },
+  },
+  {
     name: "studio_delete_run",
     description: "Delete an old goal/run and its saved run file from Studio.",
     inputSchema: {
@@ -657,6 +803,13 @@ export async function handleToolCall(name, args = {}) {
             teamDefinition: detail.teamDefinition || null,
             teamMembers: detail.teamMembers || [],
             teamAlignment,
+            stageProgress:
+              detailRes?.stageProgress ||
+              (localEngine ? localEngine.getStageProgress(detail) : null),
+            latestCriticReview: (detail.criticReviews || []).at(-1) || null,
+            patchesWithoutCoreProgress:
+              detail.counters?.patchesWithoutCoreProgress || 0,
+            pivotsCount: (detail.pivots || []).length,
             boundScheduleIds: detail.options?.boundScheduleIds || [],
             currentNode: detail.currentNode,
             openRisks: (detail.risks || []).filter(
@@ -680,7 +833,7 @@ export async function handleToolCall(name, args = {}) {
 
   if (name === "studio_start") {
     const payload = {
-      templateId: args.templateId || config.defaultTemplate || "game-dev",
+      templateId: args.templateId || config.defaultTemplate || "focused-team",
       title: args.title,
       goal: args.goal,
       designQuestions: args.designQuestions,
@@ -763,8 +916,35 @@ export async function handleToolCall(name, args = {}) {
     return { ok: true, uiUrl: API_BASE, ...createLocalEngine().deleteRun(args.runId) };
   }
 
+  if (name === "studio_brief") {
+    const targetRunId = await resolveTargetRunId(args.runId);
+    const httpRes = await tryHttp(
+      "GET",
+      `/api/runs/${encodeURIComponent(targetRunId)}/brief`,
+    );
+    if (httpRes.liveServer)
+      return { ok: true, uiUrl: API_BASE, ...httpRes.data };
+    return {
+      ok: true,
+      uiUrl: API_BASE,
+      ...createLocalEngine().generateTeamBrief(targetRunId),
+    };
+  }
+
   const runId = await resolveTargetRunId(args.runId);
   const routeMap = {
+    studio_critic_verdict: {
+      path: "critic-verdict",
+      fn: (e) => e.recordCriticVerdict(runId, args),
+    },
+    studio_pivot: {
+      path: "pivot",
+      fn: (e) => e.pivotApproach(runId, args),
+    },
+    studio_advance_stage: {
+      path: "stage",
+      fn: (e) => e.advanceStage(runId, args),
+    },
     studio_spawn_thinking: {
       path: "think",
       fn: (e) => e.spawnThinking(runId, args),

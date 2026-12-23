@@ -92,6 +92,69 @@ export const NODE_IDS = [
   "gate_review",
 ];
 
+export const STAGE_ORDER = ["core", "reliability", "polish"];
+export const STAGE_LABELS = {
+  core: "1 · Prove the Core",
+  reliability: "2 · Reliability & Edge Cases",
+  polish: "3 · Interface & Delivery",
+};
+
+export function normalizeStage(phase) {
+  const raw = String(phase || "")
+    .trim()
+    .toLowerCase();
+  if (!raw) return undefined;
+  if (raw === "core") return "core";
+  if (raw === "reliability") return "reliability";
+  if (raw === "polish" || raw === "interface" || raw === "delivery")
+    return "polish";
+  return undefined;
+}
+
+export function normalizeArtifacts(list, existing = []) {
+  if (!Array.isArray(list)) return Array.isArray(existing) ? existing : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const rawPath =
+      typeof item === "string"
+        ? item.trim()
+        : String(item?.path || "").trim();
+    if (!rawPath) continue;
+    const key = rawPath.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const ext = path.extname(rawPath).toLowerCase();
+    const inferredKind = [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".webp",
+      ".gif",
+      ".svg",
+    ].includes(ext)
+      ? "image"
+      : [".csv", ".json", ".tsv", ".txt", ".md"].includes(ext)
+        ? "data"
+        : [".diff", ".patch"].includes(ext)
+          ? "diff"
+          : "file";
+    const kind =
+      typeof item === "object" &&
+      ["image", "data", "trajectory", "diff", "file"].includes(item?.kind)
+        ? item.kind
+        : inferredKind;
+    out.push({
+      path: rawPath,
+      label:
+        (typeof item === "object" && String(item?.label || "").trim()) ||
+        path.basename(rawPath),
+      kind,
+    });
+  }
+  return out;
+}
+
 function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
@@ -139,7 +202,7 @@ export class StudioEngine extends EventEmitter {
     return resolveTemplate(
       this.templates,
       run?.templateId,
-      this.config.defaultTemplate || "game-dev",
+      this.config.defaultTemplate || "focused-team",
     );
   }
 
@@ -211,7 +274,7 @@ export class StudioEngine extends EventEmitter {
     const tpl = resolveTemplate(
       this.templates,
       templateId,
-      this.config.defaultTemplate || "game-dev",
+      this.config.defaultTemplate || "focused-team",
     );
     const seed = tpl.demoSeed || {};
     const now = new Date().toISOString();
@@ -278,6 +341,7 @@ export class StudioEngine extends EventEmitter {
         evaluatorRevisions: 0,
         architectReplans: 0,
         detGateRuns: 0,
+        patchesWithoutCoreProgress: 0,
       },
       context: {
         designMemos: null,
@@ -339,6 +403,10 @@ export class StudioEngine extends EventEmitter {
         updatedAt: now,
       })),
       thinkingThreads: [],
+      criticReviews: [],
+      pivots: [],
+      unlockedStages: ["core"],
+      teamDefinition: this.normalizeTeamDefinition(tpl.defaultTeamDefinition),
       healthStatus: seed.healthStatus || "unknown",
       healthAudits: (seed.healthAudits || []).map((a) => ({
         ...a,
@@ -404,7 +472,7 @@ export class StudioEngine extends EventEmitter {
     )
       throw Error("Invalid or duplicate run ID");
     const templateId =
-      spec.templateId || this.config.defaultTemplate || "game-dev";
+      spec.templateId || this.config.defaultTemplate || "focused-team";
     const nodes = {};
     for (const nid of NODE_IDS) {
       nodes[nid] = { ...defaultNodeState(), ...(spec.nodes?.[nid] || {}) };
@@ -455,6 +523,7 @@ export class StudioEngine extends EventEmitter {
         evaluatorRevisions: 0,
         architectReplans: 0,
         detGateRuns: 0,
+        patchesWithoutCoreProgress: 0,
         ...(spec.counters || {}),
       },
       context: {
@@ -490,6 +559,11 @@ export class StudioEngine extends EventEmitter {
       teamDefinition: this.normalizeTeamDefinition(spec.teamDefinition),
       teamMembers: [],
       thinkingThreads: spec.thinkingThreads || [],
+      criticReviews: Array.isArray(spec.criticReviews) ? spec.criticReviews : [],
+      pivots: Array.isArray(spec.pivots) ? spec.pivots : [],
+      unlockedStages: Array.isArray(spec.unlockedStages)
+        ? spec.unlockedStages
+        : ["core"],
       healthStatus: spec.healthStatus || "unknown",
       healthAudits: spec.healthAudits || [],
       auditorRunning: false,
@@ -548,9 +622,9 @@ export class StudioEngine extends EventEmitter {
   normalizeTeamDefinition(def = null) {
     const raw = def && typeof def === "object" ? def : {};
     const coordinationMode =
-      raw.coordinationMode === "event-driven"
-        ? "event-driven"
-        : "continuous-coaching";
+      raw.coordinationMode === "continuous-coaching"
+        ? "continuous-coaching"
+        : "event-driven";
     const leadershipCheckInMinutes =
       raw.leadershipCheckInMinutes !== undefined &&
       raw.leadershipCheckInMinutes !== null
@@ -569,22 +643,173 @@ export class StudioEngine extends EventEmitter {
         : coordinationMode === "continuous-coaching" ||
           requireLeadershipSchedule;
     const requiredRoles = Array.isArray(raw.requiredRoles)
-      ? [...new Set(raw.requiredRoles.map((r) => String(r).trim()).filter(Boolean))]
-      : ["director", "worker"];
+      ? [
+          ...new Set(
+            raw.requiredRoles.map((r) => String(r).trim()).filter(Boolean),
+          ),
+        ]
+      : ["director", "worker", "consolidator"];
     return {
       coordinationMode,
       leadershipCheckInMinutes,
       requireLeadershipSchedule,
       singleWriter: raw.singleWriter !== false,
       allowPollingSchedules,
+      maxActiveTasks:
+        raw.maxActiveTasks !== undefined && raw.maxActiveTasks !== null
+          ? Math.max(0, Number(raw.maxActiveTasks) || 0)
+          : 1,
+      maxPatchesWithoutCoreProgress:
+        raw.maxPatchesWithoutCoreProgress !== undefined &&
+        raw.maxPatchesWithoutCoreProgress !== null
+          ? Math.max(1, Number(raw.maxPatchesWithoutCoreProgress) || 2)
+          : 2,
       requireTaskCriteria: raw.requireTaskCriteria !== false,
       requireGoalCriteria: raw.requireGoalCriteria !== false,
       requireCriteriaSync: raw.requireCriteriaSync !== false,
       requireMemberThreads: raw.requireMemberThreads !== false,
       separateRubricAuthorship: raw.separateRubricAuthorship !== false,
       enforcePhaseGate: raw.enforcePhaseGate !== false,
+      requireProofEvidence: raw.requireProofEvidence !== false,
       requiredRoles,
     };
+  }
+
+  getStageProgress(run) {
+    const trace = run?.traceability || [];
+    const backlog = run?.backlog || [];
+    const unlocked = new Set(
+      Array.isArray(run?.unlockedStages) && run.unlockedStages.length
+        ? run.unlockedStages.map((s) => normalizeStage(s)).filter(Boolean)
+        : ["core"],
+    );
+    unlocked.add("core");
+
+    const goalByStage = { core: [], reliability: [], polish: [] };
+    for (const item of trace) {
+      if (item?.tier !== "goal") continue;
+      const st = normalizeStage(item.phase);
+      if (st) goalByStage[st].push(item);
+    }
+
+    const unprovenCoreGoals = goalByStage.core.filter(
+      (g) => g.status !== "proven",
+    );
+    const coreCompleted =
+      goalByStage.core.length > 0 && unprovenCoreGoals.length === 0;
+    const reliabilityUnlocked =
+      unlocked.has("reliability") ||
+      (goalByStage.core.length === 0 ? true : unprovenCoreGoals.length === 0);
+
+    const unprovenReliabilityGoals = goalByStage.reliability.filter(
+      (g) => g.status !== "proven",
+    );
+    const reliabilityCompleted =
+      reliabilityUnlocked &&
+      goalByStage.reliability.length > 0 &&
+      unprovenReliabilityGoals.length === 0;
+    const polishUnlocked =
+      unlocked.has("polish") ||
+      (reliabilityUnlocked &&
+        (goalByStage.reliability.length === 0
+          ? true
+          : unprovenReliabilityGoals.length === 0));
+
+    const unprovenPolishGoals = goalByStage.polish.filter(
+      (g) => g.status !== "proven",
+    );
+    const polishCompleted =
+      polishUnlocked &&
+      goalByStage.polish.length > 0 &&
+      unprovenPolishGoals.length === 0;
+
+    const currentStage = !reliabilityUnlocked
+      ? "core"
+      : !polishUnlocked
+        ? "reliability"
+        : "polish";
+
+    const stages = STAGE_ORDER.map((id) => {
+      const goals = goalByStage[id];
+      const tasks = backlog.filter((b) => normalizeStage(b.phase) === id);
+      return {
+        id,
+        label: STAGE_LABELS[id],
+        unlocked:
+          id === "core"
+            ? true
+            : id === "reliability"
+              ? reliabilityUnlocked
+              : polishUnlocked,
+        completed:
+          id === "core"
+            ? coreCompleted
+            : id === "reliability"
+              ? reliabilityCompleted
+              : polishCompleted,
+        goalTotal: goals.length,
+        goalProven: goals.filter((g) => g.status === "proven").length,
+        taskTotal: tasks.length,
+        taskDone: tasks.filter((t) => t.bucket === "done").length,
+      };
+    });
+
+    return {
+      currentStage,
+      stages,
+      unprovenCoreGoals: unprovenCoreGoals.map((g) => ({
+        id: g.id,
+        title: g.title,
+        status: g.status,
+      })),
+      unprovenReliabilityGoals: unprovenReliabilityGoals.map((g) => ({
+        id: g.id,
+        title: g.title,
+        status: g.status,
+      })),
+    };
+  }
+
+  advanceStage(runId, { stage, reason = "", force = false } = {}) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const target = normalizeStage(stage);
+    if (!target || target === "core") {
+      throw new Error("Target stage must be 'reliability' or 'polish'.");
+    }
+    const progress = this.getStageProgress(run);
+    if (!force) {
+      if (
+        (target === "reliability" || target === "polish") &&
+        progress.unprovenCoreGoals.length
+      ) {
+        throw new Error(
+          `Cannot unlock ${target}: ${progress.unprovenCoreGoals.length} Stage 1 (Core) goal criterion(a) remain unproven (${progress.unprovenCoreGoals.map((g) => g.title).join(", ")}). Prove them first or pass force: true as Human Lead.`,
+        );
+      }
+      if (target === "polish" && progress.unprovenReliabilityGoals.length) {
+        throw new Error(
+          `Cannot unlock polish: ${progress.unprovenReliabilityGoals.length} Stage 2 (Reliability) goal criterion(a) remain unproven (${progress.unprovenReliabilityGoals.map((g) => g.title).join(", ")}).`,
+        );
+      }
+    }
+    run.unlockedStages = Array.isArray(run.unlockedStages)
+      ? run.unlockedStages
+      : ["core"];
+    if (target === "polish" && !run.unlockedStages.includes("reliability")) {
+      run.unlockedStages.push("reliability");
+    }
+    if (!run.unlockedStages.includes(target)) {
+      run.unlockedStages.push(target);
+    }
+    this.recordEvent(
+      run,
+      "stage_unlocked",
+      `Unlocked stage "${STAGE_LABELS[target]}"${force ? " (Human Lead override)" : ""}${reason ? `: ${reason}` : ""}`,
+    );
+    this.recordCheckpoint(run, `Stage Unlocked · ${STAGE_LABELS[target]}`);
+    this.saveRun(run);
+    return { run, stageProgress: this.getStageProgress(run) };
   }
 
   dedupeCriteria(run) {
@@ -783,8 +1008,17 @@ export class StudioEngine extends EventEmitter {
     }
 
     if (isRunning && (run.mode === "live" || nonRetired.length > 0)) {
+      const roleMatches = (memberRole, requiredRole) => {
+        if (memberRole === requiredRole) return true;
+        if (
+          requiredRole === "consolidator" &&
+          (memberRole === "reviewer" || memberRole === "critic")
+        )
+          return true;
+        return false;
+      };
       for (const role of definition.requiredRoles) {
-        if (!active.some((m) => m.role === role)) {
+        if (!active.some((m) => roleMatches(m.role, role))) {
           issues.push({
             code: "missing_required_role",
             severity: "high",
@@ -948,24 +1182,34 @@ export class StudioEngine extends EventEmitter {
       }
     }
 
+    if (isRunning && definition.maxActiveTasks > 0) {
+      const activeTasks = (run.backlog || []).filter(
+        (b) => b.bucket === "active",
+      );
+      if (activeTasks.length > definition.maxActiveTasks) {
+        issues.push({
+          code: "wip_limit_exceeded",
+          severity: "medium",
+          message: `WIP focus limit exceeded: ${activeTasks.length} tasks are simultaneously active (limit ${definition.maxActiveTasks}): ${activeTasks.map((t) => t.title).join(", ")}. Focus on one slice at a time.`,
+          taskIds: activeTasks.map((t) => t.id),
+        });
+      }
+    }
+
     if (isRunning && definition.enforcePhaseGate) {
-      const unprovenCoreGoals = trace.filter(
-        (t) =>
-          t.tier === "goal" &&
-          t.phase === "core" &&
-          t.status !== "proven",
-      );
-      const activeInterfaceTasks = (run.backlog || []).filter(
-        (b) =>
-          b.bucket === "active" &&
-          (b.phase === "interface" || b.phase === "delivery"),
-      );
-      if (unprovenCoreGoals.length && activeInterfaceTasks.length) {
+      const stageProg = this.getStageProgress(run);
+      const unprovenCoreGoals = stageProg.unprovenCoreGoals;
+      const activeLateTasks = (run.backlog || []).filter((b) => {
+        if (b.bucket !== "active") return false;
+        const st = normalizeStage(b.phase);
+        return st === "reliability" || st === "polish";
+      });
+      if (unprovenCoreGoals.length && activeLateTasks.length) {
         issues.push({
           code: "premature_interface_work",
           severity: "high",
-          message: `Phase-gate violation: ${activeInterfaceTasks.length} active interface/delivery task(s) (${activeInterfaceTasks.map((t) => t.title).join(", ")}) while ${unprovenCoreGoals.length} core goal criterion(a) remain unproven (${unprovenCoreGoals.map((g) => g.title).join(", ")}). Prove core system dynamics before UI/playtest polish.`,
-          taskIds: activeInterfaceTasks.map((t) => t.id),
+          message: `Stage-gate violation: ${activeLateTasks.length} active Stage 2/3 task(s) (${activeLateTasks.map((t) => t.title).join(", ")}) while ${unprovenCoreGoals.length} Stage 1 (Core) goal criterion(a) remain unproven (${unprovenCoreGoals.map((g) => g.title).join(", ")}). Prove core system dynamics first.`,
+          taskIds: activeLateTasks.map((t) => t.id),
           criteriaIds: unprovenCoreGoals.map((g) => g.id),
         });
       }
@@ -1270,37 +1514,89 @@ export class StudioEngine extends EventEmitter {
       check,
       falsifier = undefined,
       phase = undefined,
+      evidence = undefined,
+      artifacts = undefined,
       status = "testing",
       tier = "milestone",
       riskReason = undefined,
       linkedRiskIds = undefined,
       updatedBy = "user",
       acknowledgeByDirector = false,
+      overrideEvidence = false,
     },
   ) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
+    const definition = this.normalizeTeamDefinition(run.teamDefinition);
+    const actorNorm = String(updatedBy || "")
+      .trim()
+      .toLowerCase();
+    if (
+      definition.separateRubricAuthorship &&
+      (actorNorm === "worker" || actorNorm === "builder")
+    ) {
+      throw new Error(
+        "Rubric authorship separation: Lead Builders cannot author, modify, or self-prove Studio goal/milestone criteria. Raise a risk for the Independent Critic or Human Lead instead.",
+      );
+    }
     const cs = this.ensureCriteriaSyncState(run);
     const validTier = tier === "goal" ? "goal" : "milestone";
-    const validPhase = ["core", "interface", "delivery"].includes(phase)
-      ? phase
-      : undefined;
+    const validPhase = normalizeStage(phase);
+    const validStatus = ["proven", "testing", "open", "risk"].includes(status)
+      ? status
+      : "testing";
+    const cleanTitle = String(title || "Design thread").trim();
+    const existingIdx = run.traceability.findIndex(
+      (t) =>
+        (t.tier === "goal" ? "goal" : "milestone") === validTier &&
+        String(t.title || "").trim().toLowerCase() === cleanTitle.toLowerCase(),
+    );
+    const prev = existingIdx >= 0 ? run.traceability[existingIdx] : null;
+    const effectiveEvidence =
+      evidence !== undefined ? String(evidence || "").trim() : prev?.evidence || "";
+    const effectiveFalsifier =
+      falsifier !== undefined
+        ? String(falsifier || "").trim()
+        : prev?.falsifier || "";
+    if (
+      definition.requireProofEvidence &&
+      validTier === "goal" &&
+      validStatus === "proven" &&
+      !overrideEvidence
+    ) {
+      if (!effectiveEvidence || !effectiveFalsifier) {
+        throw new Error(
+          `Proof gate blocked: cannot mark goal criterion "${cleanTitle}" as proven without concrete whole-artifact evidence and a declared falsifier (or pass overrideEvidence: true as Human Lead).`,
+        );
+      }
+    }
+
     const now = new Date().toISOString();
     const entry = {
       id: `tr-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 4)}`,
       tier: validTier,
       threadId: threadId || null,
       link: link || null,
-      title: String(title || "Design thread").trim(),
-      rule: rule || "",
-      check: check || "",
+      title: cleanTitle,
+      rule: rule || prev?.rule || "",
+      check: check || prev?.check || "",
       ...(falsifier !== undefined
         ? { falsifier: String(falsifier || "").trim() }
-        : {}),
-      ...(validPhase ? { phase: validPhase } : {}),
-      status: ["proven", "testing", "open", "risk"].includes(status)
-        ? status
-        : "testing",
+        : prev?.falsifier
+          ? { falsifier: prev.falsifier }
+          : {}),
+      ...(evidence !== undefined
+        ? { evidence: String(evidence || "").trim() }
+        : prev?.evidence
+          ? { evidence: prev.evidence }
+          : {}),
+      ...(artifacts !== undefined
+        ? { artifacts: normalizeArtifacts(artifacts, prev?.artifacts || []) }
+        : prev?.artifacts?.length
+          ? { artifacts: prev.artifacts }
+          : {}),
+      ...(validPhase ? { phase: validPhase } : prev?.phase ? { phase: prev.phase } : {}),
+      status: validStatus,
       ...(riskReason !== undefined
         ? { riskReason: String(riskReason || "").trim() }
         : {}),
@@ -1309,12 +1605,6 @@ export class StudioEngine extends EventEmitter {
         : {}),
       updatedAt: now,
     };
-    const existingIdx = run.traceability.findIndex(
-      (t) =>
-        (t.tier === "goal" ? "goal" : "milestone") === validTier &&
-        String(t.title || "").trim().toLowerCase() ===
-          entry.title.toLowerCase(),
-    );
     if (existingIdx >= 0)
       run.traceability[existingIdx] = {
         ...run.traceability[existingIdx],
@@ -1323,6 +1613,15 @@ export class StudioEngine extends EventEmitter {
       };
     else run.traceability.push(entry);
     this.dedupeCriteria(run);
+
+    if (
+      validTier === "goal" &&
+      normalizeStage(entry.phase) === "core" &&
+      validStatus === "proven" &&
+      run.counters
+    ) {
+      run.counters.patchesWithoutCoreProgress = 0;
+    }
 
     if (
       threadId &&
@@ -1364,15 +1663,19 @@ export class StudioEngine extends EventEmitter {
       updatedBy = "user",
       acknowledgeByDirector = false,
       notifyDirector = false,
+      overrideEvidence = false,
       summary = "",
     } = {},
   ) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
     const definition = this.normalizeTeamDefinition(run.teamDefinition);
+    const actorNorm = String(updatedBy || "")
+      .trim()
+      .toLowerCase();
     if (
       definition.separateRubricAuthorship &&
-      String(updatedBy || "").trim().toLowerCase() === "worker" &&
+      (actorNorm === "worker" || actorNorm === "builder") &&
       (Array.isArray(criteria) || (typeof goal === "string" && goal.trim()))
     ) {
       throw new Error(
@@ -1387,6 +1690,39 @@ export class StudioEngine extends EventEmitter {
     }
 
     if (Array.isArray(criteria)) {
+      // Pre-validate proof evidence gate before mutating state
+      if (definition.requireProofEvidence && !overrideEvidence) {
+        for (const raw of criteria) {
+          if (!raw || typeof raw !== "object") continue;
+          const title = String(raw.title || "").trim();
+          if (!title) continue;
+          const tier = raw.tier === "goal" ? "goal" : "milestone";
+          if (tier === "goal" && raw.status === "proven") {
+            const existing =
+              (raw.id && run.traceability.find((t) => t.id === raw.id)) ||
+              run.traceability.find(
+                (t) =>
+                  (t.tier === "goal" ? "goal" : "milestone") === tier &&
+                  String(t.title || "").trim().toLowerCase() ===
+                    title.toLowerCase(),
+              );
+            const effEvidence =
+              raw.evidence !== undefined
+                ? String(raw.evidence || "").trim()
+                : existing?.evidence || "";
+            const effFalsifier =
+              raw.falsifier !== undefined
+                ? String(raw.falsifier || "").trim()
+                : existing?.falsifier || "";
+            if (!effEvidence || !effFalsifier) {
+              throw new Error(
+                `Proof gate blocked: cannot mark goal criterion "${title}" as proven without concrete whole-artifact evidence and a declared falsifier (or pass overrideEvidence: true as Human Lead).`,
+              );
+            }
+          }
+        }
+      }
+
       if (replaceTier === "all") {
         run.traceability = [];
       } else if (replaceTier === "goal" || replaceTier === "milestone") {
@@ -1400,37 +1736,12 @@ export class StudioEngine extends EventEmitter {
         const title = String(raw.title || "").trim();
         if (!title) continue;
         const tier = raw.tier === "goal" ? "goal" : "milestone";
-        const validPhase = ["core", "interface", "delivery"].includes(raw.phase)
-          ? raw.phase
-          : undefined;
+        const validPhase = normalizeStage(raw.phase);
         const status = ["proven", "testing", "open", "risk"].includes(
           raw.status,
         )
           ? raw.status
           : "open";
-        const entry = {
-          id:
-            raw.id ||
-            `tr-${tier === "goal" ? "g" : "m"}-${crypto.randomUUID().slice(0, 6)}`,
-          tier,
-          threadId: raw.threadId || null,
-          link: raw.link || null,
-          title,
-          rule: String(raw.rule || "").trim(),
-          check: String(raw.check || "").trim(),
-          ...(raw.falsifier !== undefined
-            ? { falsifier: String(raw.falsifier || "").trim() }
-            : {}),
-          ...(validPhase ? { phase: validPhase } : {}),
-          status,
-          ...(raw.riskReason !== undefined
-            ? { riskReason: String(raw.riskReason || "").trim() }
-            : {}),
-          ...(Array.isArray(raw.linkedRiskIds)
-            ? { linkedRiskIds: [...new Set(raw.linkedRiskIds.filter(Boolean))] }
-            : {}),
-          updatedAt: now,
-        };
         const idxById = raw.id
           ? run.traceability.findIndex((t) => t.id === raw.id)
           : -1;
@@ -1440,6 +1751,42 @@ export class StudioEngine extends EventEmitter {
             String(t.title || "").trim().toLowerCase() === title.toLowerCase(),
         );
         const idx = idxById >= 0 ? idxById : idxByTitle;
+        const prev = idx >= 0 ? run.traceability[idx] : null;
+        const entry = {
+          id:
+            raw.id ||
+            `tr-${tier === "goal" ? "g" : "m"}-${crypto.randomUUID().slice(0, 6)}`,
+          tier,
+          threadId: raw.threadId || null,
+          link: raw.link || null,
+          title,
+          rule: String(raw.rule || prev?.rule || "").trim(),
+          check: String(raw.check || prev?.check || "").trim(),
+          ...(raw.falsifier !== undefined
+            ? { falsifier: String(raw.falsifier || "").trim() }
+            : prev?.falsifier
+              ? { falsifier: prev.falsifier }
+              : {}),
+          ...(raw.evidence !== undefined
+            ? { evidence: String(raw.evidence || "").trim() }
+            : prev?.evidence
+              ? { evidence: prev.evidence }
+              : {}),
+          ...(raw.artifacts !== undefined
+            ? { artifacts: normalizeArtifacts(raw.artifacts, prev?.artifacts || []) }
+            : prev?.artifacts?.length
+              ? { artifacts: prev.artifacts }
+              : {}),
+          ...(validPhase ? { phase: validPhase } : prev?.phase ? { phase: prev.phase } : {}),
+          status,
+          ...(raw.riskReason !== undefined
+            ? { riskReason: String(raw.riskReason || "").trim() }
+            : {}),
+          ...(Array.isArray(raw.linkedRiskIds)
+            ? { linkedRiskIds: [...new Set(raw.linkedRiskIds.filter(Boolean))] }
+            : {}),
+          updatedAt: now,
+        };
         if (idx >= 0) {
           run.traceability[idx] = {
             ...run.traceability[idx],
@@ -1448,6 +1795,14 @@ export class StudioEngine extends EventEmitter {
           };
         } else {
           run.traceability.push(entry);
+        }
+        if (
+          tier === "goal" &&
+          normalizeStage(entry.phase) === "core" &&
+          status === "proven" &&
+          run.counters
+        ) {
+          run.counters.patchesWithoutCoreProgress = 0;
         }
       }
       this.dedupeCriteria(run);
@@ -1924,31 +2279,61 @@ export class StudioEngine extends EventEmitter {
       id = null,
       title,
       bucket = "next",
-      owner = "Worker",
+      owner = "Lead Builder",
       phase = undefined,
       sourceLink = null,
       notes = "",
       acceptanceCriteria = undefined,
+      overrideStageGate = false,
+      overrideWip = false,
     },
   ) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
     run.backlog = run.backlog || [];
+    const definition = this.normalizeTeamDefinition(run.teamDefinition);
     const validBucket = ["active", "next", "deferred", "done"].includes(bucket)
       ? bucket
       : "next";
-    const validPhase = ["core", "interface", "delivery"].includes(phase)
-      ? phase
-      : undefined;
+    const validPhase = normalizeStage(phase);
 
     const existingIdx = id
       ? run.backlog.findIndex((b) => b.id === id)
       : run.backlog.findIndex(
           (b) => b.title.toLowerCase() === String(title || "").toLowerCase(),
         );
+    const prev = existingIdx >= 0 ? run.backlog[existingIdx] : null;
+    const effectiveTitle = title || prev?.title || "Untitled task";
+    const effectiveStage = validPhase || normalizeStage(prev?.phase);
+
+    if (validBucket === "active") {
+      if (definition.enforcePhaseGate && !overrideStageGate && effectiveStage) {
+        const prog = this.getStageProgress(run);
+        const stageInfo = prog.stages.find((s) => s.id === effectiveStage);
+        if (stageInfo && !stageInfo.unlocked) {
+          const blockers =
+            effectiveStage === "reliability" || prog.unprovenCoreGoals.length
+              ? prog.unprovenCoreGoals
+              : prog.unprovenReliabilityGoals;
+          throw new Error(
+            `Stage gate blocked: cannot activate Stage "${STAGE_LABELS[effectiveStage]}" task "${effectiveTitle}" while earlier goal criteria remain unproven (${blockers.map((g) => g.title).join(", ")}). Prove Stage 1 Core first, or pass overrideStageGate: true as Human Lead.`,
+          );
+        }
+      }
+
+      if (definition.maxActiveTasks > 0 && !overrideWip) {
+        const otherActive = run.backlog.filter(
+          (b) => b.bucket === "active" && (!prev || b.id !== prev.id),
+        );
+        if (otherActive.length >= definition.maxActiveTasks) {
+          throw new Error(
+            `WIP focus limit (${definition.maxActiveTasks}): "${otherActive[0].title}" is already active. Finish, move to Up Next, or defer it before activating "${effectiveTitle}" (or pass overrideWip: true).`,
+          );
+        }
+      }
+    }
 
     if (existingIdx >= 0) {
-      const prev = run.backlog[existingIdx];
       run.backlog[existingIdx] = {
         ...prev,
         ...(title ? { title } : {}),
@@ -1969,7 +2354,7 @@ export class StudioEngine extends EventEmitter {
     } else {
       run.backlog.push({
         id: id || `bl-${crypto.randomUUID().slice(0, 6)}`,
-        title: title || "Untitled task",
+        title: effectiveTitle,
         bucket: validBucket,
         owner,
         ...(validPhase ? { phase: validPhase } : {}),
@@ -1986,7 +2371,7 @@ export class StudioEngine extends EventEmitter {
     this.recordEvent(
       run,
       "backlog_updated",
-      `Roadmap [${validBucket}]: ${title || id}`,
+      `Roadmap [${validBucket}${effectiveStage ? ` · ${effectiveStage}` : ""}]: ${effectiveTitle}`,
     );
     this.saveRun(run);
     return run;
@@ -2155,6 +2540,400 @@ export class StudioEngine extends EventEmitter {
     );
     this.saveRun(run);
     return run;
+  }
+
+  // ================= ANTI-GOODHART CRITIC VERDICT & PIVOT GUARD =================
+  enforceCriticVerdictGuards(payload = {}) {
+    const requested = ["PASS", "REVISE", "REJECT", "PIVOT_RESET"].includes(
+      payload.verdict,
+    )
+      ? payload.verdict
+      : "REVISE";
+    const wholeArtifactInspected = payload.wholeArtifactInspected === true;
+    const trajectoryVerified = payload.trajectoryVerified === true;
+    const proxyGamingDetected = payload.proxyGamingDetected === true;
+    const foundationViable = payload.foundationViable !== false;
+
+    let effectiveVerdict = requested;
+    const downgradeReasons = [];
+
+    if (!foundationViable && requested !== "PIVOT_RESET") {
+      effectiveVerdict = "PIVOT_RESET";
+      downgradeReasons.push(
+        "foundationViable=false escalated verdict to PIVOT_RESET.",
+      );
+    } else if (requested === "PASS") {
+      if (proxyGamingDetected) {
+        effectiveVerdict = "REJECT";
+        downgradeReasons.push(
+          "Downgraded from PASS to REJECT because proxyGamingDetected=true.",
+        );
+      } else if (!wholeArtifactInspected || !trajectoryVerified) {
+        effectiveVerdict = "REVISE";
+        downgradeReasons.push(
+          "Downgraded from PASS to REVISE: Critic must directly inspect whole-artifact visuals/raw outputs AND verify full lifecycle trajectory before certifying PASS.",
+        );
+      }
+    }
+
+    return {
+      requestedVerdict: requested,
+      effectiveVerdict,
+      downgraded: effectiveVerdict !== requested,
+      downgradeNote: downgradeReasons.join(" "),
+      wholeArtifactInspected,
+      trajectoryVerified,
+      proxyGamingDetected,
+      foundationViable,
+    };
+  }
+
+  async recordCriticVerdict(runId, payload = {}) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+    const definition = this.normalizeTeamDefinition(run.teamDefinition);
+    run.criticReviews = Array.isArray(run.criticReviews)
+      ? run.criticReviews
+      : [];
+    run.counters = run.counters || {};
+
+    const checked = this.enforceCriticVerdictGuards(payload);
+    const stage =
+      normalizeStage(payload.stage) || this.getStageProgress(run).currentStage;
+    const artifacts = normalizeArtifacts(payload.artifacts || []);
+    const findings = Array.isArray(payload.findings)
+      ? payload.findings.map((f) => String(f || "").trim()).filter(Boolean)
+      : [];
+    const entry = {
+      id: `cr-${run.criticReviews.length + 1}-${crypto.randomUUID().slice(0, 4)}`,
+      at: new Date().toISOString(),
+      stage,
+      requestedVerdict: checked.requestedVerdict,
+      verdict: checked.effectiveVerdict,
+      downgraded: checked.downgraded,
+      downgradeNote: checked.downgradeNote,
+      wholeArtifactInspected: checked.wholeArtifactInspected,
+      trajectoryVerified: checked.trajectoryVerified,
+      proxyGamingDetected: checked.proxyGamingDetected,
+      foundationViable: checked.foundationViable,
+      rubricAuditNote: String(payload.rubricAuditNote || "").trim(),
+      findings,
+      targetedFix: String(payload.targetedFix || "").trim(),
+      fastestNextCheck: String(payload.fastestNextCheck || "").trim(),
+      artifacts,
+      model: String(payload.model || "Independent Critic").slice(0, 80),
+      threadId: payload.threadId || null,
+      link: payload.link || null,
+    };
+
+    run.criticReviews.push(entry);
+    run.healthStatus =
+      entry.verdict === "PASS"
+        ? "green"
+        : entry.verdict === "REVISE"
+          ? "amber"
+          : "red";
+
+    let pivotTriggered = false;
+    if (entry.verdict === "PASS") {
+      run.counters.patchesWithoutCoreProgress = 0;
+    } else if (entry.verdict === "PIVOT_RESET" || !entry.foundationViable) {
+      pivotTriggered = true;
+    } else {
+      run.counters.patchesWithoutCoreProgress =
+        Number(run.counters.patchesWithoutCoreProgress || 0) + 1;
+      if (
+        run.counters.patchesWithoutCoreProgress >=
+        definition.maxPatchesWithoutCoreProgress
+      ) {
+        pivotTriggered = true;
+      }
+    }
+
+    const headline =
+      `Critic ${entry.verdict} (${STAGE_LABELS[stage] || stage})` +
+      (entry.downgraded ? " [guard enforced]" : "") +
+      (findings[0] ? ` — ${findings[0].slice(0, 90)}` : "");
+    const reportLines = [
+      headline,
+      entry.downgradeNote ? `Guard: ${entry.downgradeNote}` : "",
+      entry.rubricAuditNote ? `Audit: ${entry.rubricAuditNote}` : "",
+      entry.targetedFix ? `Next fix: ${entry.targetedFix}` : "",
+    ].filter(Boolean);
+    this.addDirectorReport(run.id, {
+      author: "director",
+      kind: entry.verdict === "PASS" ? "report" : "steer",
+      model: entry.model,
+      headline,
+      text: reportLines.join("\n"),
+      threadId: entry.threadId,
+      link: entry.link,
+    });
+
+    this.recordEvent(
+      run,
+      "critic_verdict",
+      `Independent Critic verdict: ${entry.verdict}${entry.downgraded ? ` (downgraded from ${entry.requestedVerdict})` : ""}`,
+    );
+
+    if (pivotTriggered) {
+      const stopReason = {
+        kind: "pivot_required",
+        title:
+          entry.verdict === "PIVOT_RESET" || !entry.foundationViable
+            ? "Foundation Pivot Needed — Critic Flagged Rotten Foundation"
+            : `Pivot Check — ${run.counters.patchesWithoutCoreProgress} cycles without core progress`,
+        detail:
+          entry.targetedFix ||
+          entry.rubricAuditNote ||
+          findings[0] ||
+          "Patching the current approach is not advancing Stage 1 Core goals. Choose whether to start a clean fresh approach or explicitly continue patching.",
+        verdict: entry.verdict,
+        criticReviewId: entry.id,
+        at: new Date().toISOString(),
+      };
+      await this.pauseTeam(run.id, {
+        reason: stopReason.title,
+        stopReason,
+        interruptLive: true,
+      });
+    } else {
+      this.saveRun(run);
+    }
+
+    return {
+      run,
+      review: entry,
+      pivotTriggered,
+      patchesWithoutCoreProgress: run.counters.patchesWithoutCoreProgress || 0,
+    };
+  }
+
+  async pivotApproach(
+    runId,
+    {
+      lessonsLearned = "",
+      freshHypothesis = "",
+      resetTaskTitle = "",
+      resetTaskCheck = "",
+      resume = false,
+    } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+    run.pivots = Array.isArray(run.pivots) ? run.pivots : [];
+    const pivotNum = run.pivots.length + 1;
+    const now = new Date().toISOString();
+
+    const archivedTasks = [];
+    for (const task of run.backlog || []) {
+      if (task.bucket === "active" || task.bucket === "next") {
+        archivedTasks.push({ id: task.id, title: task.title, bucket: task.bucket });
+        task.bucket = "deferred";
+        task.notes = `[Archived before Pivot #${pivotNum}] ${task.notes || ""}`.trim();
+        task.updatedAt = now;
+      }
+    }
+
+    const pivotEntry = {
+      id: `pivot-${pivotNum}`,
+      at: now,
+      lessonsLearned: String(lessonsLearned || "").trim(),
+      freshHypothesis: String(freshHypothesis || "").trim(),
+      archivedTasks,
+    };
+    run.pivots.push(pivotEntry);
+
+    const newTaskTitle =
+      String(resetTaskTitle || freshHypothesis || "").trim() ||
+      `Clean-slate Stage 1 Core prototype (Pivot #${pivotNum})`;
+    run.backlog.unshift({
+      id: `bl-pivot-${pivotNum}-${crypto.randomUUID().slice(0, 4)}`,
+      title: newTaskTitle,
+      bucket: "active",
+      phase: "core",
+      owner: "Lead Builder",
+      sourceLink: null,
+      notes: [
+        lessonsLearned ? `Lessons from prior attempt: ${lessonsLearned}` : "",
+        freshHypothesis ? `Fresh hypothesis: ${freshHypothesis}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      acceptanceCriteria: this.normalizeAcceptanceCriteria([
+        resetTaskCheck ||
+          "Capture whole-artifact visual & lifecycle trajectory evidence and pass Independent Critic review",
+      ]),
+      updatedAt: now,
+    });
+
+    run.unlockedStages = ["core"];
+    run.counters.patchesWithoutCoreProgress = 0;
+    run.counters.evaluatorRevisions = 0;
+    run.counters.loopRetries = 0;
+    run.healthStatus = "unknown";
+    run.stopReason = null;
+    run.pausedReason = null;
+    run.lastTransition = `Pivot #${pivotNum} started — fresh Stage 1 Core prototype`;
+
+    this.addDirectorReport(run.id, {
+      author: "user",
+      headline: `Started Pivot #${pivotNum}: ${newTaskTitle}`,
+      text: [
+        `Archived ${archivedTasks.length} prior active/next task(s) as reference benchmark.`,
+        lessonsLearned ? `Lessons learned: ${lessonsLearned}` : "",
+        freshHypothesis ? `Fresh hypothesis: ${freshHypothesis}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    });
+    this.recordEvent(
+      run,
+      "foundation_pivot",
+      `Pivot #${pivotNum}: archived prior approach and launched clean Stage 1 Core focus "${newTaskTitle}".`,
+    );
+    this.recordCheckpoint(run, `Pivot #${pivotNum} · Clean Slate`);
+    this.saveRun(run);
+
+    if (resume && run.paused) {
+      await this.resumeTeam(run.id, {
+        resumeNote: `Pivot #${pivotNum}: ${newTaskTitle}`,
+      });
+    }
+    return { run, pivot: pivotEntry };
+  }
+
+  resolveSafeArtifactPath(run, rawPath) {
+    const clean = String(rawPath || "").trim();
+    if (!clean) return null;
+    const repoRoot = path.resolve(this.config.repoPath || process.cwd());
+    const runsRoot = path.resolve(this.runsDir);
+    const candidates = path.isAbsolute(clean)
+      ? [path.resolve(clean)]
+      : [path.resolve(repoRoot, clean), path.resolve(runsRoot, clean)];
+    const roots = [repoRoot.toLowerCase(), runsRoot.toLowerCase()];
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase();
+      const inside = roots.some(
+        (root) => lower === root || lower.startsWith(root + path.sep),
+      );
+      if (!inside) continue;
+      if (fs.existsSync(candidate) && !fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  generateTeamBrief(runId) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+    const tpl = this.getTemplateForRun(run);
+    const def = this.normalizeTeamDefinition(run.teamDefinition);
+    const stageProg = this.getStageProgress(run);
+    const stageId = stageProg.currentStage;
+    const stageLabel = STAGE_LABELS[stageId] || stageId;
+
+    const stageGoals = (run.traceability || []).filter(
+      (t) =>
+        t.tier === "goal" &&
+        (!t.phase || normalizeStage(t.phase) === stageId),
+    );
+    const activeTasks = (run.backlog || []).filter(
+      (b) => b.bucket === "active",
+    );
+    const openRisks = (run.risks || []).filter((r) => r.status !== "resolved");
+    const lastPivot = (run.pivots || []).slice(-1)[0] || null;
+    const invariants = [
+      ...new Set([
+        ...(tpl?.invariants || []),
+        ...(this.config.harness?.invariants || []),
+      ]),
+    ];
+
+    const criteriaBlock = stageGoals.length
+      ? stageGoals
+          .map(
+            (g, i) =>
+              `${i + 1}. **${g.title}** [${g.status}]\n   - Outcome: ${g.rule || "(define)"}\n   - Verification: ${g.check || "(define)"}\n   - Falsifier (must rule out): ${g.falsifier || "(REQUIRED — specify degenerate failure mode)"}`,
+          )
+          .join("\n")
+      : "- (Add 2–4 falsifiable Stage 1 Core goal criteria before starting work.)";
+
+    const activeTaskBlock = activeTasks.length
+      ? activeTasks
+          .map(
+            (t) =>
+              `- [${t.id}] **${t.title}** (${t.phase || stageId})${t.notes ? `\n  Notes: ${t.notes}` : ""}`,
+          )
+          .join("\n")
+      : "- (No active task yet — define ONE Stage 1 Core focus task.)";
+
+    const builderBrief = [
+      `# Lead Builder Charter — ${run.title}`,
+      `**Studio runId:** \`${run.id}\` | **Current Stage:** ${stageLabel} | **Mode:** ${def.coordinationMode} (ZERO polling timers)`,
+      `**Overarching Goal:** ${run.goal}`,
+      lastPivot
+        ? `**Active Pivot (#${run.pivots.length}):** ${lastPivot.freshHypothesis || lastPivot.lessonsLearned}`
+        : "",
+      ``,
+      `## Your Single Active Focus (WIP = ${def.maxActiveTasks})`,
+      activeTaskBlock,
+      ``,
+      `## Locked ${stageLabel} Criteria & Falsifiers`,
+      criteriaBlock,
+      ``,
+      `## Non-Negotiable Rules`,
+      `- **Own hypothesis → code → experiments → visual/raw captures end-to-end.** Prefer deleting or rethinking broken rules over adding compensating constants.`,
+      `- **Stage Gate (${stageLabel}):** Do NOT build Stage 2 (Reliability) or Stage 3 (Interface/Polish) work while Stage 1 Core criteria remain unproven. Studio enforces this in code.`,
+      `- **No Rubric Authorship:** NEVER edit, weaken, or mark goal/milestone criteria \`proven\`. Raise a risk via \`studio_update_risk\` if a check seems flawed.`,
+      `- **Whole-Artifact Evidence Required:** Before requesting Critic review, capture reproducible whole-artifact outputs (visual screenshots / full lifecycle trajectories, NOT just aggregate counters) and pass them to the Critic.`,
+      `- **Pivot Honesty:** If 2 revision cycles do not move core outcomes, STOP patching and tell the Critic/Lead so we can decide whether to start clean.`,
+      ...invariants.map((inv) => `- ${inv}`),
+      openRisks.length
+        ? `\n## Open Risks to Watch\n${openRisks.map((rk) => `- [${rk.severity}] ${rk.title}`).join("\n")}`
+        : "",
+      ``,
+      `## Reporting to Studio`,
+      `- Update factual status via \`studio_activity\` (role: \`"worker"\`), update per-task checks via \`studio_update_backlog\`, and raise blockers via \`studio_update_risk\`.`,
+      `- When your candidate + whole-artifact captures are ready, post a brief summary via \`studio_report\` and wake the **Independent Critic** (event-driven — never on a timer).`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const criticBrief = [
+      `# Independent Critic Charter — ${run.title}`,
+      `**Studio runId:** \`${run.id}\` | **Current Stage:** ${stageLabel} | **Fresh-Context Event-Driven Review (ZERO polling)**`,
+      `**Overarching Goal:** ${run.goal}`,
+      ``,
+      `## Locked ${stageLabel} Criteria & Falsifiers`,
+      criteriaBlock,
+      ``,
+      `## Mandatory Adversarial Audit Protocol`,
+      `1. **Inspect the Whole Artifact First:** Open and inspect actual visual captures / raw lifecycle trajectories / diffs — NEVER certify from summary counters alone.`,
+      `2. **Test Every Falsifier:** Actively try to break the claim. Could a frozen, stunted, or degenerate system pass these metrics?`,
+      `3. **Audit Foundation Viability:** Is the approach emerging from clean, simple rules — or accumulating fragile patches on a rotten foundation? If patching isn't working, set \`foundationViable: false\` and return \`verdict: "PIVOT_RESET"\`.`,
+      `4. **Record Verdict in Studio:** Call MCP tool \`studio_critic_verdict\` with \`runId: "${run.id}"\`, \`verdict\` (\`PASS | REVISE | REJECT | PIVOT_RESET\`), \`wholeArtifactInspected\`, \`trajectoryVerified\`, \`proxyGamingDetected\`, \`foundationViable\`, \`artifacts\`, \`findings\`, \`targetedFix\`, and \`fastestNextCheck\`.`,
+      `5. **Proving Criteria:** Only mark a goal criterion \`proven\` via \`studio_update_criteria\` (\`updatedBy: "critic"\`) with concrete \`evidence\` and attached \`artifacts\` after whole-artifact verification passes.`,
+      `6. **Stay Strictly Read-Only:** Never edit runtime code. Never schedule 5-minute polling check-ins.`,
+    ].join("\n");
+
+    return {
+      runId: run.id,
+      title: run.title,
+      templateId: tpl.id,
+      templateName: tpl.name,
+      currentStage: stageId,
+      stageLabel,
+      coordinationMode: def.coordinationMode,
+      maxActiveTasks: def.maxActiveTasks,
+      maxPatchesWithoutCoreProgress: def.maxPatchesWithoutCoreProgress,
+      builderBrief,
+      criticBrief,
+    };
   }
 
   // ================= ON-REQUEST TEAM HEALTH AUDIT =================
@@ -2524,7 +3303,7 @@ export class StudioEngine extends EventEmitter {
 
   ensureStopAndPauseState(run, { isLegacyAttached = false } = {}) {
     if (!run.templateId)
-      run.templateId = this.config.defaultTemplate || "game-dev";
+      run.templateId = this.config.defaultTemplate || "focused-team";
     if (typeof run.paused !== "boolean") run.paused = run.status === "paused";
     if (!("pausedAt" in run))
       run.pausedAt = run.paused
@@ -2536,6 +3315,13 @@ export class StudioEngine extends EventEmitter {
       run.pausedAccumulatedMs = 0;
     if (!("stopReason" in run)) run.stopReason = null;
     if (!Array.isArray(run.risks)) run.risks = [];
+    if (!Array.isArray(run.criticReviews)) run.criticReviews = [];
+    if (!Array.isArray(run.pivots)) run.pivots = [];
+    if (!Array.isArray(run.unlockedStages) || !run.unlockedStages.length)
+      run.unlockedStages = ["core"];
+    if (!run.counters) run.counters = {};
+    if (typeof run.counters.patchesWithoutCoreProgress !== "number")
+      run.counters.patchesWithoutCoreProgress = 0;
     if (!run.teamDefinition)
       run.teamDefinition = this.normalizeTeamDefinition();
     if (!Array.isArray(run.teamMembers)) run.teamMembers = [];
@@ -3369,6 +4155,19 @@ export class StudioEngine extends EventEmitter {
       };
     }
 
+    if (run.paused && run.stopReason?.kind === "pivot_required") {
+      return {
+        required: true,
+        kind: "pivot_required",
+        headline: `Team stopped — ${run.stopReason.title || "Foundation Pivot Decision Needed"}`,
+        detail:
+          run.stopReason.detail ||
+          "Patching the current approach is not advancing Stage 1 Core goals. Decide whether to start a clean fresh approach or explicitly continue patching.",
+        ctaLabel: "Start Fresh Approach (Pivot)",
+        ctaTarget: "pivot",
+      };
+    }
+
     if (run.paused && run.stopReason) {
       return {
         required: true,
@@ -3427,13 +4226,16 @@ export class StudioEngine extends EventEmitter {
   summarizeRun(run) {
     return {
       id: run.id,
-      templateId: run.templateId || this.config.defaultTemplate || "game-dev",
+      templateId: run.templateId || this.config.defaultTemplate || "focused-team",
       title: run.title,
       goal: run.goal,
       mode: run.mode,
       profile: run.profile || this.config.defaultProfile || "lean",
       status: run.status,
       currentNode: run.currentNode,
+      stageProgress: this.getStageProgress(run),
+      criticReviewsCount: (run.criticReviews || []).length,
+      pivotsCount: (run.pivots || []).length,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
       counters: run.counters,
@@ -3495,7 +4297,7 @@ export class StudioEngine extends EventEmitter {
     const template = resolveTemplate(
       this.templates,
       templateId,
-      this.config.defaultTemplate || "game-dev",
+      this.config.defaultTemplate || "focused-team",
     );
     if (
       mode === "live" &&
@@ -3563,6 +4365,7 @@ export class StudioEngine extends EventEmitter {
         evaluatorRevisions: 0,
         architectReplans: 0,
         detGateRuns: 0,
+        patchesWithoutCoreProgress: 0,
       },
       context: {
         designMemos: skipDesign ? [] : null,
@@ -3586,9 +4389,14 @@ export class StudioEngine extends EventEmitter {
       traceability: [],
       backlog: [],
       risks: [],
-      teamDefinition: this.normalizeTeamDefinition(options.teamDefinition),
+      teamDefinition: this.normalizeTeamDefinition(
+        options.teamDefinition || template.defaultTeamDefinition,
+      ),
       teamMembers: [],
       thinkingThreads: [],
+      criticReviews: [],
+      pivots: [],
+      unlockedStages: ["core"],
       healthStatus: "unknown",
       healthAudits: [],
       auditorRunning: false,
@@ -4074,6 +4882,8 @@ export class StudioEngine extends EventEmitter {
             title: slice.title,
             notes: slice.hypothesis,
             bucket: "active",
+            phase: this.getStageProgress(run).currentStage,
+            overrideWip: prof.maxSlices > 1,
             acceptanceCriteria: [slice.predictedUserEffect].filter(Boolean),
           });
       }
@@ -4225,18 +5035,82 @@ export class StudioEngine extends EventEmitter {
         link: res.link,
         model: res.model,
       });
-      node.output = res.output;
+      const guarded = this.enforceCriticVerdictGuards(res.output);
+      const effectiveOutput = {
+        ...res.output,
+        requestedVerdict: guarded.requestedVerdict,
+        verdict: guarded.effectiveVerdict,
+        downgraded: guarded.downgraded,
+        downgradeNote: guarded.downgradeNote,
+      };
+      node.output = effectiveOutput;
       node.finishedAt = new Date().toISOString();
-      run.context.evaluatorVerdict = res.output;
+      run.context.evaluatorVerdict = effectiveOutput;
+      run.criticReviews = Array.isArray(run.criticReviews)
+        ? run.criticReviews
+        : [];
+      run.criticReviews.push({
+        id: `cr-${run.criticReviews.length + 1}-${crypto.randomUUID().slice(0, 4)}`,
+        at: new Date().toISOString(),
+        stage: this.getStageProgress(run).currentStage,
+        requestedVerdict: guarded.requestedVerdict,
+        verdict: guarded.effectiveVerdict,
+        downgraded: guarded.downgraded,
+        downgradeNote: guarded.downgradeNote,
+        wholeArtifactInspected: guarded.wholeArtifactInspected,
+        trajectoryVerified: guarded.trajectoryVerified,
+        proxyGamingDetected: guarded.proxyGamingDetected,
+        foundationViable: guarded.foundationViable,
+        rubricAuditNote: effectiveOutput.rubricAuditNote || "",
+        findings: effectiveOutput.findings || [],
+        targetedFix: effectiveOutput.targetedFix || "",
+        fastestNextCheck: effectiveOutput.fastestNextCheck || "",
+        artifacts: normalizeArtifacts(run.context.gateManifest?.artifacts || []),
+        model: res.model || "Independent Critic",
+        threadId: res.threadId || null,
+        link: res.link || null,
+      });
 
-      const verdict = res.output.verdict;
+      const verdict = guarded.effectiveVerdict;
       if (verdict === "PASS") {
+        run.counters.patchesWithoutCoreProgress = 0;
         node.status = "passed";
         run.activeEdge = "evaluator->delivery";
-        run.lastTransition = `Reviewer PASS (${res.output.winningSliceId}) → Delivery`;
+        run.lastTransition = `Critic PASS (${effectiveOutput.winningSliceId}) → Delivery`;
         run.currentNode = "delivery";
-        this.recordCheckpoint(run, "Reviewer PASS");
+        this.recordCheckpoint(run, "Critic PASS");
         this.saveRun(run);
+        return;
+      }
+
+      const def = this.normalizeTeamDefinition(run.teamDefinition);
+      run.counters.patchesWithoutCoreProgress =
+        Number(run.counters.patchesWithoutCoreProgress || 0) + 1;
+      if (
+        verdict === "PIVOT_RESET" ||
+        !guarded.foundationViable ||
+        run.counters.patchesWithoutCoreProgress >=
+          def.maxPatchesWithoutCoreProgress
+      ) {
+        node.status = "failed";
+        const stopReason = {
+          kind: "pivot_required",
+          title:
+            verdict === "PIVOT_RESET" || !guarded.foundationViable
+              ? "Foundation Pivot Needed — Critic Flagged Rotten Foundation"
+              : `Pivot Check — ${run.counters.patchesWithoutCoreProgress} cycles without core progress`,
+          detail:
+            effectiveOutput.targetedFix ||
+            effectiveOutput.rubricAuditNote ||
+            "Patching is not advancing Stage 1 Core goals. Decide whether to start fresh or continue.",
+          verdict,
+          at: new Date().toISOString(),
+        };
+        await this.pauseTeam(run.id, {
+          reason: stopReason.title,
+          stopReason,
+          interruptLive: true,
+        });
         return;
       }
 

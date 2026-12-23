@@ -35,9 +35,24 @@ For an existing agent team, use the [reports API or MCP tools](docs/integrations
 
 The optional **Live** workflow targets a compatible T3 Code bridge. It can launch billable threads, execute a configured command and ask the delivery agent to merge a candidate. Read the [setup and limitations](docs/integrations.md) before enabling it. This adapter is experimental.
 
-## Customize the team
+## Default team structure (`focused-team`)
 
-Game Development is the default. Software Engineering and Research Simulation are included. Copy [the game template](templates/game-dev.json), change its unique lowercase ID and name, edit role labels, responsibilities, rubrics, presets and demo data, then restart Studio. IDs use letters, digits and hyphens. The six role keys are fixed so the workflow and relationship filters stay connected.
+**Focused Studio Team** is the default 4-node structure built to eliminate coordination theater, polling chatter, proxy-gaming, and sunk-cost patching:
+
+1. **You · Lead** — Owns vision, Stage 1 falsifiers, stage unlocks, Pivot/Start-Fresh decisions, and final visual/feel judgment.
+2. **Lead Builder** — One continuous AI owner (WIP = 1 active task) owning hypothesis, clean implementation, matched experiments, and whole-artifact visual/raw captures.
+3. **Independent Critic** — Fresh-context adversarial AI (different model family), **event-driven only (zero polling)**. Inspects whole artifacts & trajectories, tests falsifiers, and issues `PASS`, `REVISE`, `REJECT`, or `PIVOT_RESET` via `studio_critic_verdict`.
+4. **Ground Truth Harness** — Zero-token deterministic checks, matched controls, and reproducible visual/raw artifact captures.
+
+### Hard guardrails enforced by Studio
+
+- **Sequential Stage Gates (`1 · Core Proof` → `2 · Reliability` → `3 · Polish`)**: Studio blocks activating Stage 2/3 tasks while Stage 1 Core goal criteria remain unproven (unless explicitly overridden by the Human Lead).
+- **WIP = 1 Active Focus**: Blocks activating multiple concurrent slices unless explicitly overridden.
+- **Anti-Goodhart Critic Gate & Evidence Locks**: Workers/Builders cannot author, weaken, or self-prove criteria. Marking a goal criterion `proven` requires concrete whole-artifact evidence and a declared falsifier. Any Critic `PASS` lacking `wholeArtifactInspected: true` or `trajectoryVerified: true` (or flagging `proxyGamingDetected` / `foundationViable: false`) is automatically downgraded.
+- **Foundation Pivot Circuit Breaker**: After 2 revision cycles without advancing a core criterion (or whenever the Critic flags `foundationViable: false`), Studio pauses with a **WAITING FOR YOU** Pivot decision (`studio_pivot`) to archive the old attempt and start clean.
+- **Stage-Locked Team Briefs (`studio_brief`)**: Generates exact copy-paste charters for Lead Builder and Independent Critic threads.
+
+Legacy 6-role templates (`game-dev`, `software-engineering`, `research-simulation`) remain supported and drop-in customizable under `templates/`.
 
 Copy [the workspace configuration](config/workspace.json) to `config/workspace.local.json` for personal settings. Select a `defaultTemplate` or adjust profile budgets. Use [the environment example](.env.example) for port and webhook overrides in `.env.local`.
 

@@ -146,7 +146,10 @@ export const EVALUATOR_VERDICT_SCHEMA = {
     "verdict",
     "winningSliceId",
     "rubricScores",
+    "wholeArtifactInspected",
+    "trajectoryVerified",
     "proxyGamingDetected",
+    "foundationViable",
     "rubricAuditNote",
     "findings",
     "targetedFix",
@@ -155,21 +158,39 @@ export const EVALUATOR_VERDICT_SCHEMA = {
     "humanQuestion",
   ],
   properties: {
-    verdict: { type: "string", enum: ["PASS", "REVISE", "REJECT"] },
+    verdict: {
+      type: "string",
+      enum: ["PASS", "REVISE", "REJECT", "PIVOT_RESET"],
+    },
     winningSliceId: { type: "string" },
     rubricScores: {
       type: "object",
       additionalProperties: { type: "integer", minimum: 1, maximum: 5 },
     },
+    wholeArtifactInspected: {
+      type: "boolean",
+      description:
+        "True ONLY if the Critic directly inspected whole-artifact outputs (visuals, screenshots, raw state, or end-to-end runs), not merely aggregate summary counters.",
+    },
+    trajectoryVerified: {
+      type: "boolean",
+      description:
+        "True ONLY if full lifecycle / multi-step progression was verified against falsifiers (not a single static end-state snapshot).",
+    },
     proxyGamingDetected: {
       type: "boolean",
       description:
-        "True if passing numeric checks mask a frozen, stunted, or degenerate system or if the worker weakened/self-authored pass bars.",
+        "True if passing numeric checks mask a frozen, stunted, or degenerate system or if the builder weakened/self-authored pass bars.",
+    },
+    foundationViable: {
+      type: "boolean",
+      description:
+        "False if the underlying architecture/model is accumulating patches without real progress and should trigger a clean Pivot / Start-Fresh decision.",
     },
     rubricAuditNote: {
       type: "string",
       description:
-        "Explicit check of whether the proxy metrics still faithfully reflect the overarching goal and lifecycle trajectories.",
+        "Explicit check of whether the proxy metrics still faithfully reflect the overarching goal, whole-artifact visuals, and lifecycle trajectories.",
     },
     findings: { type: "array", items: { type: "string" } },
     targetedFix: { type: "string" },

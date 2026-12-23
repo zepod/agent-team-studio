@@ -14,21 +14,25 @@ export function loadTemplates(templatesDir) {
       const data = JSON.parse(
         fs.readFileSync(path.join(templatesDir, file), "utf8"),
       );
+      const coreRoles = ["director", "consolidator", "worker", "harness"];
       if (
         !/^[a-z0-9-]+$/.test(data?.id || "") ||
         templates[data.id] ||
-        ![
-          "director",
-          "thinking",
-          "consolidator",
-          "worker",
-          "harness",
-          "auditor",
-        ].every((key) => data.roles?.[key]?.label)
+        !coreRoles.every((key) => data.roles?.[key]?.label)
       )
         throw Error(
-          "Expected unique lowercase template ID and six labeled roles",
+          "Expected unique lowercase template ID and core labeled roles (director, consolidator, worker, harness)",
         );
+      if (!Array.isArray(data.roleOrder) || !data.roleOrder.length) {
+        data.roleOrder = [
+          "director",
+          "auditor",
+          "thinking",
+          "consolidator",
+          "harness",
+          "worker",
+        ].filter((k) => Boolean(data.roles?.[k]?.label));
+      }
       templates[data.id] = data;
     } catch (error) {
       throw Error(file + ": " + error.message);
@@ -40,10 +44,11 @@ export function loadTemplates(templatesDir) {
 export function resolveTemplate(
   templates,
   templateId,
-  fallbackId = "game-dev",
+  fallbackId = "focused-team",
 ) {
   if (templateId && templates[templateId]) return templates[templateId];
   if (fallbackId && templates[fallbackId]) return templates[fallbackId];
+  if (templates["focused-team"]) return templates["focused-team"];
   const first = Object.values(templates)[0];
   if (!first)
     throw new Error("No team templates found in templates/ directory.");
@@ -102,7 +107,7 @@ export function buildTeamSpecs(config, template, profileId = null) {
 
   const auditorAuto = Boolean(config.greaterLoop?.autoTrigger);
 
-  return {
+  const specs = {
     director: {
       id: "director",
       engine: "Human",
@@ -110,19 +115,6 @@ export function buildTeamSpecs(config, template, profileId = null) {
       effort: "Creative Control",
       costTier: "0 tokens",
       ...(r.director || {}),
-    },
-    auditor: {
-      id: "auditor",
-      ...formatModel(models.auditor),
-      ...(r.auditor || {}),
-      contextMode: auditorAuto
-        ? `Greater loop (every ${config.greaterLoop?.everyInterventions || 10} steers)`
-        : r.auditor?.contextMode || "On request only (0 idle tokens)",
-    },
-    thinking: {
-      id: "thinking",
-      ...formatModel(models.design),
-      ...(r.thinking || {}),
     },
     consolidator: {
       id: "consolidator",
@@ -150,4 +142,24 @@ export function buildTeamSpecs(config, template, profileId = null) {
       ...(r.harness || {}),
     },
   };
+
+  if (r.auditor) {
+    specs.auditor = {
+      id: "auditor",
+      ...formatModel(models.auditor),
+      ...(r.auditor || {}),
+      contextMode: auditorAuto
+        ? `Greater loop (every ${config.greaterLoop?.everyInterventions || 10} steers)`
+        : r.auditor?.contextMode || "On request only (0 idle tokens)",
+    };
+  }
+  if (r.thinking) {
+    specs.thinking = {
+      id: "thinking",
+      ...formatModel(models.design),
+      ...(r.thinking || {}),
+    };
+  }
+
+  return specs;
 }

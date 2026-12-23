@@ -718,7 +718,10 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
           verdict: "REJECT",
           winningSliceId: "",
           rubricScores: makeScores(2),
+          wholeArtifactInspected: true,
+          trajectoryVerified: true,
           proxyGamingDetected: true,
+          foundationViable: true,
           rubricAuditNote:
             "Candidate passed narrow proxy counts via an asymmetric hack that breaks lifecycle intent.",
           findings: [
@@ -741,9 +744,12 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
           verdict: "REVISE",
           winningSliceId: winner,
           rubricScores: makeScores(3),
+          wholeArtifactInspected: true,
+          trajectoryVerified: true,
           proxyGamingDetected: false,
+          foundationViable: true,
           rubricAuditNote:
-            "Proxy metrics align with intent, but held-out trajectory lags expected pace.",
+            "Whole-artifact visual & trajectory align with intent, but held-out pace lags slightly.",
           findings: [
             "Core change is promising, but edge-case response is slightly slower than expected on held-out check.",
           ],
@@ -762,9 +768,12 @@ export async function runDryNode({ stepType, payload, run, config, template }) {
         verdict: "PASS",
         winningSliceId: winner,
         rubricScores: makeScores(5),
+        wholeArtifactInspected: true,
+        trajectoryVerified: true,
         proxyGamingDetected: false,
+        foundationViable: true,
         rubricAuditNote:
-          "Lifecycle trajectories and falsifiers verified against overarching goal with no proxy gaming.",
+          "Whole-artifact visuals, lifecycle trajectories, and falsifiers verified against overarching goal with no proxy gaming.",
         findings: [
           "All invariants hold across primary and held-out baselines.",
           "Matched controls confirm expected directional improvement with zero regressions.",

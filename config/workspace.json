@@ -1,7 +1,7 @@
 {
   "name": "Agent Team Studio",
   "repoPath": ".",
-  "defaultTemplate": "game-dev",
+  "defaultTemplate": "focused-team",
   "defaultProfile": "lean",
   "orchestrator": {
     "projectId": "",
