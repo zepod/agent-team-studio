@@ -243,6 +243,15 @@ const TOOLS = [
         check: { type: "string" },
         tier: { type: "string", enum: ["goal", "milestone"] },
         status: { type: "string", enum: ["proven", "testing", "open", "risk"] },
+        riskReason: {
+          type: "string",
+          description: "Why this criterion is at risk (shown prominently when status='risk').",
+        },
+        linkedRiskIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional IDs of related entries in the Risk register.",
+        },
         updatedBy: { type: "string" },
         acknowledgeByDirector: { type: "boolean" },
       },
@@ -278,6 +287,14 @@ const TOOLS = [
               status: {
                 type: "string",
                 enum: ["proven", "testing", "open", "risk"],
+              },
+              riskReason: {
+                type: "string",
+                description: "Why this criterion is at risk (shown prominently when status='risk').",
+              },
+              linkedRiskIds: {
+                type: "array",
+                items: { type: "string" },
               },
               threadId: { type: "string" },
               link: { type: "string" },

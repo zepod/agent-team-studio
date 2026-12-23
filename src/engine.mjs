@@ -1157,6 +1157,8 @@ export class StudioEngine extends EventEmitter {
       check,
       status = "testing",
       tier = "milestone",
+      riskReason = undefined,
+      linkedRiskIds = undefined,
       updatedBy = "user",
       acknowledgeByDirector = false,
     },
@@ -1177,6 +1179,12 @@ export class StudioEngine extends EventEmitter {
       status: ["proven", "testing", "open", "risk"].includes(status)
         ? status
         : "testing",
+      ...(riskReason !== undefined
+        ? { riskReason: String(riskReason || "").trim() }
+        : {}),
+      ...(Array.isArray(linkedRiskIds)
+        ? { linkedRiskIds: [...new Set(linkedRiskIds.filter(Boolean))] }
+        : {}),
       updatedAt: now,
     };
     const existingIdx = threadId
@@ -1278,6 +1286,12 @@ export class StudioEngine extends EventEmitter {
           rule: String(raw.rule || "").trim(),
           check: String(raw.check || "").trim(),
           status,
+          ...(raw.riskReason !== undefined
+            ? { riskReason: String(raw.riskReason || "").trim() }
+            : {}),
+          ...(Array.isArray(raw.linkedRiskIds)
+            ? { linkedRiskIds: [...new Set(raw.linkedRiskIds.filter(Boolean))] }
+            : {}),
           updatedAt: now,
         };
         const idx = raw.id

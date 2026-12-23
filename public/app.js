@@ -664,6 +664,45 @@ function inspect() {
     const c = r.traceability[id];
     if (!c) return "";
     const tier = c.tier === "goal" ? "goal" : "milestone";
+    const openRisks = (r.risks || []).filter((x) => x.status !== "resolved");
+    const explicitIds = new Set(c.linkedRiskIds || []);
+    const words = `${c.title} ${c.rule} ${c.check}`
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 4);
+    const matchedRisks = openRisks.filter(
+      (rk) =>
+        explicitIds.has(rk.id) ||
+        rk.linkedCriterionId === c.id ||
+        words.some((w) =>
+          `${rk.title} ${rk.detail}`.toLowerCase().includes(w),
+        ),
+    );
+    const editRiskReason = () =>
+      ask(
+        "Why is this criterion at risk?",
+        `<label>Risk summary / evidence<textarea name="riskReason" required placeholder="What is failing or uncertain, and what evidence shows it?">${esc(c.riskReason || "")}</textarea></label>`,
+        (d) =>
+          post("link-thread", {
+            ...c,
+            tier,
+            status: "risk",
+            riskReason: d.riskReason,
+          }),
+      );
+    const riskBox =
+      c.status === "risk" || c.riskReason
+        ? `<div class="warn" style="margin:12px 0;padding:12px;border:1px solid #ff979966;border-radius:9px;background:rgba(255,151,153,0.08)"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b class="failed">⚠ At risk</b>${btn(c.riskReason ? "Edit reason" : "+ Add reason", editRiskReason, "flat")}</div><p style="margin:0;color:#f3e1e1">${c.riskReason ? esc(c.riskReason) : "No specific risk reason recorded yet. Click <b>+ Add reason</b> or inspect the related open risks below."}</p>${
+            matchedRisks.length
+              ? `<hr style="margin:10px 0"><small>Related open risks (${matchedRisks.length})</small>${matchedRisks
+                  .map(
+                    (rk) =>
+                      `<p class="small" style="margin:6px 0 0"><b class="${rk.severity === "high" ? "failed" : "warn"}">${esc(rk.severity)}</b> · ${esc(rk.title)}${rk.detail ? `<br><span style="color:var(--muted)">${esc(rk.detail)}</span>` : ""}</p>`,
+                  )
+                  .join("")}`
+              : ""
+          }${openRisks.length ? `<div style="margin-top:10px">${pick(`Open risk register (${openRisks.length})`, "risks")}</div>` : ""}</div>`
+        : "";
     return (
       heading(c.title) +
       `<small>${tier === "goal" ? "High-level goal outcome" : "Milestone / task check"}</small>` +
@@ -672,11 +711,15 @@ function inspect() {
         tier,
         (nextTier) => post("link-thread", { ...c, tier: nextTier }),
       ) +
+      riskBox +
       `<p>${esc(c.rule)}</p><h3>Success check</h3><p>${esc(c.check)}</p>` +
       choices(
         { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
         c.status,
-        (status) => post("link-thread", { ...c, tier, status }),
+        (status) =>
+          status === "risk" && !c.riskReason
+            ? editRiskReason()
+            : post("link-thread", { ...c, tier, status }),
       ) +
       "<hr>" +
       link(c.link)

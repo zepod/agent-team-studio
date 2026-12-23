@@ -538,6 +538,25 @@ test("sleepWhenDone waits while team work is active and triggers once after idle
   assert.equal(e.getSleepWhenDone().status, "triggered");
 });
 
+test("criteria riskReason and linkedRiskIds persist via linkDesignThread and updateCriteria", async (t) => {
+  const { engine: e, options } = setup(t);
+  const r = e.createDemoRun();
+  e.linkDesignThread(r.id, {
+    tier: "goal",
+    title: "Belt survival under ±25%",
+    rule: "Planted belts should protect leeward trees.",
+    check: "All ±25% perturbations pass.",
+    status: "risk",
+    riskReason: "Belt survival failed in 94 of 98 ±25% perturbations.",
+    linkedRiskIds: [r.risks[0].id],
+  });
+  const saved = new StudioEngine(options).getRun(r.id);
+  const c = saved.traceability.find((x) => x.title === "Belt survival under ±25%");
+  assert.equal(c.status, "risk");
+  assert.equal(c.riskReason, "Belt survival failed in 94 of 98 ±25% perturbations.");
+  assert.deepEqual(c.linkedRiskIds, [r.risks[0].id]);
+});
+
 test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer auth", async (t) => {
   const { options } = setup(t);
   const { server } = createServer({
