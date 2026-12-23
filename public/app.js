@@ -978,15 +978,16 @@ function think() {
 }
 async function solveInT3(payload) {
   const id = r.id;
-  notice("Opening dedicated problem-solving session in T3 Code…");
+  const isLocal = ["localhost", "127.0.0.1"].includes(location.hostname);
+  notice("Launching dedicated problem-solving session in T3 Code…");
   const res = await api("runs/" + encodeURIComponent(id) + "/risk-session", payload);
   await load(id);
   const href = toT3Href(res.thread?.link);
-  if (href) {
+  if (href && isLocal) {
     window.location.href = href;
     notice("Opened solving session in T3 Code.");
   } else {
-    notice("Solving session created (check T3 Code).");
+    notice("Solving session launched — open it in T3 Code.");
   }
 }
 async function mitigate(x) {

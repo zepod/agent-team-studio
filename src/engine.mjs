@@ -1597,15 +1597,25 @@ export class StudioEngine extends EventEmitter {
       this.env.STUDIO_WEBHOOK_URL || process.env.STUDIO_WEBHOOK_URL;
 
     if (run.mode === "live" && bridgeReady) {
-      launched = await launchThinkingThread({
-        config: this.config,
-        template,
-        run,
-        topic,
-        contextNotes,
-        env: this.env,
-      });
-    } else if (run.mode === "live" && webhookUrl) {
+      try {
+        launched = await launchThinkingThread({
+          config: this.config,
+          template,
+          run,
+          topic,
+          contextNotes,
+          env: this.env,
+        });
+      } catch (err) {
+        if (!webhookUrl) throw err;
+        this.recordEvent(
+          run,
+          "risk_session_fallback",
+          `Direct T3 bridge unavailable (${err.message}); dispatching via webhook.`,
+        );
+      }
+    }
+    if (!launched && run.mode === "live" && webhookUrl) {
       await this.postToStudioWebhook({
         action: "spawn_thinking",
         runId: run.id,
@@ -1620,7 +1630,8 @@ export class StudioEngine extends EventEmitter {
         topic,
         model: "Webhook (launching…)",
       };
-    } else {
+    }
+    if (!launched) {
       const fakeId = `preview-risk-${crypto.randomUUID().slice(0, 6)}`;
       launched = {
         threadId: fakeId,
