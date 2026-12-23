@@ -442,6 +442,7 @@ export class StudioEngine extends EventEmitter {
         ),
       })),
       risks: spec.risks || [],
+      teamDefinition: this.normalizeTeamDefinition(spec.teamDefinition),
       teamMembers: [],
       thinkingThreads: spec.thinkingThreads || [],
       healthStatus: spec.healthStatus || "unknown",
@@ -494,6 +495,222 @@ export class StudioEngine extends EventEmitter {
       );
     }
     return run;
+  }
+
+  normalizeTeamDefinition(def = null) {
+    const raw = def && typeof def === "object" ? def : {};
+    const coordinationMode =
+      raw.coordinationMode === "scheduled" ? "scheduled" : "event-driven";
+    const allowPollingSchedules =
+      typeof raw.allowPollingSchedules === "boolean"
+        ? raw.allowPollingSchedules
+        : coordinationMode === "scheduled";
+    const requiredRoles = Array.isArray(raw.requiredRoles)
+      ? [...new Set(raw.requiredRoles.map((r) => String(r).trim()).filter(Boolean))]
+      : ["director", "worker"];
+    return {
+      coordinationMode,
+      singleWriter: raw.singleWriter !== false,
+      allowPollingSchedules,
+      requireTaskCriteria: raw.requireTaskCriteria !== false,
+      requireMemberThreads: raw.requireMemberThreads !== false,
+      requiredRoles,
+    };
+  }
+
+  validateTeamAlignment(run) {
+    this.ensureStopAndPauseState(run);
+    this.syncTeamMembers(run);
+    const definition = this.normalizeTeamDefinition(run.teamDefinition);
+    run.teamDefinition = definition;
+
+    const issues = [];
+    const members = run.teamMembers || [];
+    const nonRetired = members.filter((m) => m.status !== "retired");
+    const active = nonRetired.filter((m) => m.status === "active");
+    const paused = nonRetired.filter((m) => m.status === "paused");
+    const isRunning = run.status === "running" && !run.paused;
+
+    if (isRunning && paused.length) {
+      issues.push({
+        code: "paused_member",
+        severity: "high",
+        message: `${paused.length} team member(s) are still paused while the team is running: ${paused.map((m) => m.label || m.role).join(", ")}.`,
+        members: paused.map((m) => m.id),
+      });
+    }
+
+    if (isRunning && (run.mode === "live" || nonRetired.length > 0)) {
+      for (const role of definition.requiredRoles) {
+        if (!active.some((m) => m.role === role)) {
+          issues.push({
+            code: "missing_required_role",
+            severity: "high",
+            message: `Required role "${role}" has no active team member.`,
+            role,
+          });
+        }
+      }
+    }
+
+    if (isRunning && definition.requireMemberThreads) {
+      const missingThreads = active.filter((m) => !m.threadId);
+      if (missingThreads.length) {
+        issues.push({
+          code: "missing_member_thread",
+          severity: "high",
+          message: `${missingThreads.length} active team member(s) have no T3 thread represented: ${missingThreads.map((m) => m.label || m.role).join(", ")}.`,
+          members: missingThreads.map((m) => m.id),
+        });
+      }
+    }
+
+    if (isRunning && definition.singleWriter) {
+      const activeWorkers = active.filter((m) => m.role === "worker");
+      if (activeWorkers.length > 1) {
+        issues.push({
+          code: "duplicate_writer",
+          severity: "high",
+          message: `Single-writer rule violated: ${activeWorkers.length} active workers (${activeWorkers.map((m) => m.label || m.id).join(", ")}).`,
+          members: activeWorkers.map((m) => m.id),
+        });
+      }
+    }
+
+    if (isRunning && !definition.allowPollingSchedules) {
+      const activeScheduleIds = [
+        ...new Set(
+          [
+            ...(Array.isArray(run.options?.boundScheduleIds)
+              ? run.options.boundScheduleIds
+              : []),
+            ...active.flatMap((m) => m.scheduleIds || []),
+          ].filter(Boolean),
+        ),
+      ];
+      if (activeScheduleIds.length) {
+        issues.push({
+          code: "unexpected_polling_schedule",
+          severity: "medium",
+          message: `Team is defined as event-driven (no polling), but ${activeScheduleIds.length} schedule(s) remain bound: ${activeScheduleIds.join(", ")}.`,
+          scheduleIds: activeScheduleIds,
+        });
+      }
+    }
+
+    if (isRunning && definition.requireTaskCriteria) {
+      const openTasks = (run.backlog || []).filter(
+        (b) => b.bucket === "active" || b.bucket === "next",
+      );
+      const missingCriteria = openTasks.filter(
+        (b) => !(b.acceptanceCriteria || []).length,
+      );
+      if (missingCriteria.length) {
+        issues.push({
+          code: "tasks_missing_criteria",
+          severity: "medium",
+          message: `${missingCriteria.length} active/next task(s) lack acceptance criteria: ${missingCriteria.map((t) => t.title).join(", ")}.`,
+          taskIds: missingCriteria.map((t) => t.id),
+        });
+      }
+      if (!openTasks.length && !(run.traceability || []).length) {
+        issues.push({
+          code: "empty_board",
+          severity: "medium",
+          message:
+            "Running team has no active/next tasks or acceptance criteria on the Studio board.",
+        });
+      }
+    }
+
+    return {
+      aligned: issues.length === 0,
+      issueCount: issues.length,
+      definition,
+      issues,
+    };
+  }
+
+  async reconcileTeam(
+    runId,
+    {
+      teamDefinition = null,
+      teamMembers = null,
+      pruneDisallowedSchedules = false,
+      resumeLive = true,
+    } = {},
+  ) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    this.ensureStopAndPauseState(run);
+
+    if (teamDefinition) {
+      run.teamDefinition = this.normalizeTeamDefinition({
+        ...(run.teamDefinition || {}),
+        ...teamDefinition,
+      });
+    } else {
+      run.teamDefinition = this.normalizeTeamDefinition(run.teamDefinition);
+    }
+
+    if (Array.isArray(teamMembers)) {
+      this.syncTeamMembers(run, teamMembers);
+    } else {
+      this.syncTeamMembers(run);
+    }
+
+    let reactivated = [];
+    let prunedSchedules = [];
+    if (!run.paused && run.status === "running") {
+      reactivated = this.reconcileTeamMembers(run, { targetStatus: "active" });
+      if (
+        pruneDisallowedSchedules &&
+        !run.teamDefinition.allowPollingSchedules
+      ) {
+        const removed = new Set(
+          Array.isArray(run.options?.boundScheduleIds)
+            ? run.options.boundScheduleIds
+            : [],
+        );
+        if (run.options) run.options.boundScheduleIds = [];
+        for (const m of run.teamMembers || []) {
+          if (m.status === "retired") continue;
+          for (const sid of m.scheduleIds || []) removed.add(sid);
+          m.scheduleIds = [];
+        }
+        prunedSchedules = [...removed];
+      }
+    }
+
+    let liveDispatched = false;
+    if (reactivated.length && resumeLive && run.mode === "live") {
+      try {
+        liveDispatched = await this.dispatchLiveTeamControl(
+          run,
+          "resume_team",
+          {
+            resumeNote: "Team reconciled to match its defined roster.",
+          },
+        );
+      } catch (err) {
+        this.recordEvent(
+          run,
+          "live_resume_warn",
+          `Live reconcile webhook warning: ${err.message}`,
+        );
+      }
+    }
+
+    const alignment = this.validateTeamAlignment(run);
+    this.recordEvent(
+      run,
+      "team_reconciled",
+      alignment.aligned
+        ? "Team reconciled — roster and board match definition."
+        : `Team reconciled with ${alignment.issueCount} alignment issue(s).`,
+    );
+    this.saveRun(run);
+    return { run, reactivated, prunedSchedules, liveDispatched, alignment };
   }
 
   normalizeTeamMember(member, fallbackIdx = 0) {
@@ -1334,6 +1551,9 @@ export class StudioEngine extends EventEmitter {
       run.pausedAccumulatedMs = 0;
     if (!("stopReason" in run)) run.stopReason = null;
     if (!Array.isArray(run.risks)) run.risks = [];
+    if (!run.teamDefinition)
+      run.teamDefinition = this.normalizeTeamDefinition();
+    if (!Array.isArray(run.teamMembers)) run.teamMembers = [];
 
     if (!run.stopBudget) {
       const sc = resolveStopConditions(this.config, run.profile);
@@ -1999,6 +2219,7 @@ export class StudioEngine extends EventEmitter {
       pausedMembersCount: (run.teamMembers || []).filter(
         (m) => m.status === "paused",
       ).length,
+      teamAlignment: this.validateTeamAlignment(run),
       activeThinkingCount: (run.thinkingThreads || []).filter(
         (t) => t.status === "running",
       ).length,
@@ -2116,6 +2337,7 @@ export class StudioEngine extends EventEmitter {
       traceability: [],
       backlog: [],
       risks: [],
+      teamDefinition: this.normalizeTeamDefinition(options.teamDefinition),
       teamMembers: [],
       thinkingThreads: [],
       healthStatus: "unknown",

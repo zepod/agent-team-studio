@@ -262,3 +262,51 @@ test("running or resuming a live team reconciles paused members and dispatches f
   assert.ok(posted.at(-1).threadIds.includes("thread-reviewer"));
   assert.ok(posted.at(-1).scheduleIds.includes("sched-reviewer"));
 });
+
+test("validateTeamAlignment and reconcileTeam enforce team definition including T3 threads", async (t) => {
+  const { engine: e } = setup(t);
+  const r = e.importLiveRun({
+    id: "live-definition-check",
+    title: "Aligned team",
+    goal: "Ensure team works as defined",
+    status: "running",
+    paused: false,
+    boundScheduleIds: ["sched-legacy-poll"],
+    teamDefinition: {
+      coordinationMode: "event-driven",
+      singleWriter: true,
+      allowPollingSchedules: false,
+      requireTaskCriteria: true,
+      requireMemberThreads: true,
+      requiredRoles: ["director", "worker", "auditor"],
+    },
+    teamMembers: [
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "worker-1", role: "worker", label: "Worker 1", threadId: "t-w1", status: "active" },
+      { id: "worker-2", role: "worker", label: "Worker 2", threadId: "t-w2", status: "active" },
+      { id: "auditor", role: "auditor", label: "Auditor", threadId: null, status: "active" },
+    ],
+    backlog: [{ id: "t1", title: "Task 1", bucket: "active", acceptanceCriteria: ["Measurable check"] }],
+  });
+
+  const before = e.validateTeamAlignment(r);
+  assert.equal(before.aligned, false);
+  const codes = before.issues.map((i) => i.code);
+  assert.ok(codes.includes("duplicate_writer"));
+  assert.ok(codes.includes("missing_member_thread"));
+  assert.ok(codes.includes("unexpected_polling_schedule"));
+
+  const reconciled = await e.reconcileTeam(r.id, {
+    pruneDisallowedSchedules: true,
+    teamMembers: [
+      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
+      { id: "worker-1", role: "worker", label: "Worker 1", threadId: "t-w1", status: "active" },
+      { id: "worker-2", role: "worker", label: "Worker 2", threadId: "t-w2", status: "retired" },
+      { id: "auditor", role: "auditor", label: "Auditor", threadId: "t-aud", status: "active" },
+    ],
+  });
+
+  assert.deepEqual(reconciled.prunedSchedules, ["sched-legacy-poll"]);
+  assert.equal(reconciled.alignment.aligned, true);
+  assert.equal(reconciled.alignment.issueCount, 0);
+});

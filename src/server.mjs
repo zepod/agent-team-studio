@@ -302,6 +302,23 @@ export function createServer({
           });
         }
 
+        if (req.method === "POST" && sub === "reconcile") {
+          const body = await readBody(req);
+          const out = await engine.reconcileTeam(runId, {
+            teamDefinition: body.teamDefinition || null,
+            teamMembers: Array.isArray(body.teamMembers)
+              ? body.teamMembers
+              : null,
+            pruneDisallowedSchedules: Boolean(body.pruneDisallowedSchedules),
+            resumeLive: body.resumeLive !== false,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            ...out,
+            stopGuard: engine.getStopGuardMetrics(out.run),
+          });
+        }
+
         if (req.method === "POST" && sub === "extend-budget") {
           const body = await readBody(req);
           const out = await engine.extendStopBudget(runId, {

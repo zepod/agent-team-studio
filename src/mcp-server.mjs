@@ -268,6 +268,46 @@ const TOOLS = [
     },
   },
   {
+    name: "studio_reconcile",
+    description:
+      "Validate and reconcile a team against its teamDefinition (ensuring required roles, T3 thread representation, single writer, no disallowed polling, and acceptance criteria on active tasks).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        teamDefinition: {
+          type: "object",
+          properties: {
+            coordinationMode: { type: "string", enum: ["event-driven", "scheduled"] },
+            singleWriter: { type: "boolean" },
+            allowPollingSchedules: { type: "boolean" },
+            requireTaskCriteria: { type: "boolean" },
+            requireMemberThreads: { type: "boolean" },
+            requiredRoles: { type: "array", items: { type: "string" } },
+          },
+        },
+        teamMembers: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              role: { type: "string" },
+              label: { type: "string" },
+              threadId: { type: "string" },
+              link: { type: "string" },
+              model: { type: "string" },
+              scheduleIds: { type: "array", items: { type: "string" } },
+              status: { type: "string", enum: ["active", "paused", "retired"] },
+            },
+          },
+        },
+        pruneDisallowedSchedules: { type: "boolean" },
+        resumeLive: { type: "boolean" },
+      },
+    },
+  },
+  {
     name: "studio_extend_budget",
     description: "Extend deliberate stop guard budgets and resume cleanly.",
     inputSchema: {
@@ -423,7 +463,9 @@ export async function handleToolCall(name, args = {}) {
             status: detail.status,
             paused: detail.paused,
             team: detail.teamSummary,
+            teamDefinition: detail.teamDefinition || null,
             teamMembers: detail.teamMembers || [],
+            teamAlignment: detail.teamAlignment || null,
             boundScheduleIds: detail.options?.boundScheduleIds || [],
             statuses: detail.statuses,
             currentNode: detail.currentNode,
@@ -567,6 +609,10 @@ export async function handleToolCall(name, args = {}) {
     studio_resume: {
       path: "resume",
       fn: (e) => e.resumeTeam(runId, { resumeNote: args.resumeNote || "" }),
+    },
+    studio_reconcile: {
+      path: "reconcile",
+      fn: (e) => e.reconcileTeam(runId, args),
     },
     studio_extend_budget: {
       path: "extend-budget",

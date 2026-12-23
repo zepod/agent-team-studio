@@ -38,7 +38,21 @@ function formatBoardSnapshot(run) {
       owner: r.owner,
       linkedTaskId: r.linkedTaskId || null,
     }));
-  if (!activeTasks.length && !criteriaMatrix.length && !openRisks.length) {
+  const teamDefinition = run.teamDefinition || null;
+  const activeMembers = (run.teamMembers || [])
+    .filter((m) => m.status === "active")
+    .map((m) => ({
+      role: m.role,
+      label: m.label,
+      threadId: m.threadId || null,
+      model: m.model || null,
+    }));
+  if (
+    !activeTasks.length &&
+    !criteriaMatrix.length &&
+    !openRisks.length &&
+    !teamDefinition
+  ) {
     return run.id
       ? `\nSTUDIO BOARD (runId: "${run.id}"):\n- Keep tasks, acceptance criteria, risks, and status current via Studio MCP tools (\`studio_update_backlog\`, \`studio_update_risk\`, \`studio_link_thread\`, \`studio_activity\`).`
       : "";
@@ -46,8 +60,13 @@ function formatBoardSnapshot(run) {
   return [
     ``,
     `STUDIO BOARD (runId: "${run.id}"):`,
-    JSON.stringify({ activeTasks, criteriaMatrix, openRisks }, null, 2),
+    JSON.stringify(
+      { teamDefinition, activeMembers, activeTasks, criteriaMatrix, openRisks },
+      null,
+      2,
+    ),
     `BOARD DISCIPLINE:`,
+    `- Operate strictly according to \`teamDefinition\` (single-writer boundaries, event-driven coordination, every active team member represented as a T3 thread).`,
     `- Work directly from these active tasks, acceptance criteria, and open risks. Retire or flag stale items rather than working around them.`,
     `- Record pass/fail evidence on task criteria (\`studio_update_backlog\`), advance or raise risks (\`studio_update_risk\`), and report factual status (\`studio_activity\`) as work progresses.`,
   ].join("\n");
