@@ -470,3 +470,31 @@ test("default teamDefinition requires 5-minute continuous leadership coaching sc
 
   assert.equal(reconciled.alignment.aligned, true);
 });
+
+test("settling a goal preserves it for analysis/reopening and steer reports increment interventions", async (t) => {
+  const { engine: e, options } = setup(t);
+  const r = e.createDemoRun();
+  const beforeSteers = r.interventions.length;
+
+  e.addDirectorReport(r.id, {
+    author: "director",
+    kind: "steer",
+    model: "gemini-4-neon",
+    text: "Caught mis-aimed cut hitting pine 5746 instead of 3085; rerun with Follow aiming.",
+  });
+  assert.equal(r.interventions.length, beforeSteers + 1);
+  assert.equal(e.summarizeRun(r).interventionsCount, beforeSteers + 1);
+
+  const settled = e.settleRun(r.id, { settled: true });
+  assert.equal(settled.settled, true);
+  assert.ok(settled.settledAt);
+  assert.ok(e.getRun(r.id), "Settled goal must remain accessible on disk and in memory");
+  assert.equal(e.summarizeRun(r).settled, true);
+
+  const reloaded = new StudioEngine(options).getRun(r.id);
+  assert.equal(reloaded.settled, true);
+
+  const reopened = e.settleRun(r.id, { settled: false });
+  assert.equal(reopened.settled, false);
+  assert.equal(reopened.settledAt, null);
+});

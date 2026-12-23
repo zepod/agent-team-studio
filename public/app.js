@@ -87,17 +87,20 @@ async function api(path, body, method) {
   if (!res.ok) throw Error(data.error || res.status);
   return data;
 }
-async function deleteGoal(item) {
-  if (
-    !confirm(
-      `Delete goal "${item.title}"? This removes its saved run file.`,
-    )
-  )
-    return;
-  await api("runs/" + encodeURIComponent(item.id), null, "DELETE");
-  notice(`Deleted "${item.title}"`);
-  if (r?.id === item.id) selection = "thread";
-  await load(r?.id === item.id ? undefined : r?.id);
+async function settleGoal(item, settled = true) {
+  await api("runs/" + encodeURIComponent(item.id) + "/settle", { settled });
+  notice(
+    settled
+      ? `Settled "${item.title}" — hidden from active goals, available under Settled.`
+      : `Reopened "${item.title}".`,
+  );
+  if (settled && r?.id === item.id) {
+    selection = "thread";
+    const nextActive = list.find((x) => !x.settled && x.id !== item.id);
+    if (nextActive) return load(nextActive.id);
+    navLayer = "goals";
+  }
+  await load(settled ? r?.id : item.id);
 }
 async function load(id = r?.id) {
   const n = ++seq;
@@ -107,7 +110,8 @@ async function load(id = r?.id) {
     const demo = await api("runs/demo", {});
     return load(demo.run.id);
   }
-  if (!runs.some((x) => x.id === id)) id = runs[0].id;
+  const activeRuns = runs.filter((x) => !x.settled);
+  if (!runs.some((x) => x.id === id)) id = (activeRuns[0] || runs[0]).id;
   const data = await api("runs/" + id);
   if (n !== seq) return;
   list = runs;
@@ -144,8 +148,15 @@ function render() {
   actions = [];
   const waiting = r.status === "waiting_human" && !r.paused;
   const risks = r.risks.filter((x) => x.status !== "resolved");
+  const activeGoals = list.filter((x) => !x.settled);
+  const settledGoals = list.filter((x) => x.settled);
+  const dropdownRuns = r.settled
+    ? [...activeGoals, list.find((x) => x.id === r.id)].filter(Boolean)
+    : activeGoals.length
+      ? activeGoals
+      : list;
   $("#bar").innerHTML = `<select aria-label="Workspace run" id="runs">${options(
-    list.map((x) => [x.id, x.title]),
+    dropdownRuns.map((x) => [x.id, x.settled ? `${x.title} (settled)` : x.title]),
     r.id,
   )}</select>
  ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
@@ -178,20 +189,39 @@ function render() {
       ? `<div class="nav-layer-goals">${heading(
           "Goals",
           btn("+ New", newRun, "flat", 'aria-label="New goal"'),
-        )}${list
-          .map(
-            (x) =>
-              `<div class="row" style="gap:4px;align-items:stretch">${btn(
-                `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">${x.traceabilityCount ? esc(x.traceabilityCount) : ""} ›</span></span>`,
-                () => {
-                  selection = "thread";
-                  navLayer = "detail";
-                  return load(x.id);
-                },
-                "block flat grow" + (x.id === r.id ? " current" : ""),
-              )}${btn("×", () => deleteGoal(x), "flat", `aria-label="Delete ${esc(x.title)}" title="Delete goal"`)}</div>`,
-          )
-          .join("")}</div>`
+        )}${
+          activeGoals
+            .map(
+              (x) =>
+                `<div class="row" style="gap:4px;align-items:stretch">${btn(
+                  `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">${x.traceabilityCount ? esc(x.traceabilityCount) : ""} ›</span></span>`,
+                  () => {
+                    selection = "thread";
+                    navLayer = "detail";
+                    return load(x.id);
+                  },
+                  "block flat grow" + (x.id === r.id ? " current" : ""),
+                )}${btn("✓", () => settleGoal(x, true), "flat", `aria-label="Settle ${esc(x.title)}" title="Settle goal (hide from sidebar, keep for analysis)"`)}</div>`,
+            )
+            .join("") || '<p class="small">No active goals.</p>'
+        }${
+          settledGoals.length
+            ? `<hr><details><summary>Settled goals (${settledGoals.length})</summary>${settledGoals
+                .map(
+                  (x) =>
+                    `<div class="row" style="gap:4px;align-items:stretch;margin-top:6px">${btn(
+                      `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">›</span></span>`,
+                      () => {
+                        selection = "thread";
+                        navLayer = "detail";
+                        return load(x.id);
+                      },
+                      "block flat grow" + (x.id === r.id ? " current" : ""),
+                    )}${btn("↺", () => settleGoal(x, false), "flat", `aria-label="Reopen ${esc(x.title)}" title="Reopen goal"`)}</div>`,
+                )
+                .join("")}</details>`
+            : ""
+        }</div>`
       : `<div class="nav-layer-detail"><div class="heading" style="margin-bottom:10px">${btn(
           "← All goals",
           () => {
@@ -199,8 +229,12 @@ function render() {
             render();
           },
           "flat nav-back",
-        )}${btn("×", () => deleteGoal(r), "flat", 'aria-label="Delete current goal" title="Delete goal"')}</div>
- <div class="block" style="background:#1b2929"><h3>${esc(r.title)}</h3><p class="small">${esc(r.goal)}</p>
+        )}${
+          r.settled
+            ? btn("↺ Reopen", () => settleGoal(r, false), "flat", 'title="Reopen settled goal"')
+            : btn("✓ Settle", () => settleGoal(r, true), "flat", 'title="Settle goal (hide from sidebar, keep for analysis)"')
+        }</div>
+ <div class="block" style="background:#1b2929"><h3>${esc(r.title)}${r.settled ? ' <small>(settled)</small>' : ""}</h3><p class="small">${esc(r.goal)}</p>
  ${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven${criteriaSync ? ` · v${esc(criteriaSync.version)}${criteriaSync.inSync ? "" : " ⚠"}` : ""}</div>
  <hr>
  ${heading("Goal criteria", btn("+", () => criterion("goal"), "flat", 'aria-label="Add goal criterion"'))}

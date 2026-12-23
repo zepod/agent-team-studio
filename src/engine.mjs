@@ -2045,6 +2045,7 @@ export class StudioEngine extends EventEmitter {
       text,
       headline = "",
       author = "director",
+      kind = "report",
       model = null,
       threadId = null,
       link = null,
@@ -2085,6 +2086,7 @@ export class StudioEngine extends EventEmitter {
       at,
     });
     if (!entry) throw new Error("Report text is required.");
+    entry.kind = kind === "steer" ? "steer" : "report";
 
     if (entry.position !== null) {
       const idx = run.directorReports.findIndex(
@@ -2106,12 +2108,29 @@ export class StudioEngine extends EventEmitter {
     }
 
     run.directorReports = [entry, ...run.directorReports].slice(0, 200);
+    if (entry.kind === "steer") {
+      run.interventions = Array.isArray(run.interventions)
+        ? run.interventions
+        : [];
+      run.interventions.push({
+        id: entry.id,
+        position: entry.position ?? run.interventions.length + 1,
+        at: entry.at,
+        actor: entry.author === "user" ? "human" : "reviewer",
+        state: "acknowledged",
+        summary: entry.headline,
+      });
+    }
     if (resolvedThreadId && !run.context.controlThreadId)
       run.context.controlThreadId = resolvedThreadId;
     if (resolvedLink && !run.context.controlThreadLink)
       run.context.controlThreadLink = resolvedLink;
     if (entry.author === "director") run.lastTransition = entry.headline;
-    this.recordEvent(run, "director_report", entry.headline);
+    this.recordEvent(
+      run,
+      entry.kind === "steer" ? "intervention" : "director_report",
+      entry.headline,
+    );
     this.saveRun(run);
     return { ok: true, report: entry };
   }
@@ -2831,6 +2850,22 @@ export class StudioEngine extends EventEmitter {
     return this.runs.get(runId) || null;
   }
 
+  settleRun(runId, { settled = true } = {}) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    run.settled = Boolean(settled);
+    run.settledAt = run.settled ? new Date().toISOString() : null;
+    this.recordEvent(
+      run,
+      run.settled ? "goal_settled" : "goal_reopened",
+      run.settled
+        ? `Goal settled (hidden from active sidebar; preserved for analysis or reopening).`
+        : `Goal reopened to active sidebar.`,
+    );
+    this.saveRun(run);
+    return { ok: true, id: runId, settled: run.settled, settledAt: run.settledAt, run };
+  }
+
   deleteRun(runId) {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
@@ -2895,6 +2930,8 @@ export class StudioEngine extends EventEmitter {
       healthAuditsCount: (run.healthAudits || []).length,
       paused: Boolean(run.paused),
       pausedReason: run.pausedReason || null,
+      settled: Boolean(run.settled),
+      settledAt: run.settledAt || null,
       stopReason: run.stopReason || null,
       stopGuard: this.getStopGuardMetrics(run),
       latestReport: (run.directorReports || [])[0] || null,

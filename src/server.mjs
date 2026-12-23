@@ -271,6 +271,15 @@ export function createServer({
           return sendJson(res, 200, { ok: true, ...engine.deleteRun(runId) });
         }
 
+        if (req.method === "POST" && sub === "settle") {
+          const body = await readBody(req);
+          return sendJson(
+            res,
+            200,
+            engine.settleRun(runId, { settled: body.settled !== false }),
+          );
+        }
+
         if (req.method === "POST" && sub === "start") {
           if (run.paused) engine.resumeTeam(runId, {}).catch(() => {});
           else engine.advance(runId).catch(() => {});

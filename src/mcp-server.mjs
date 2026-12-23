@@ -425,6 +425,11 @@ const TOOLS = [
         text: { type: "string", maxLength: 2000 },
         headline: { type: "string", maxLength: 160 },
         author: { type: "string", enum: ["director", "user"] },
+        kind: {
+          type: "string",
+          enum: ["report", "steer"],
+          description: "Use 'steer' when logging a leadership coaching steer so the steers counter increments immediately.",
+        },
         model: { type: "string" },
         threadId: { type: "string" },
         link: { type: "string" },
@@ -443,6 +448,19 @@ const TOOLS = [
         checkpointIndex: { type: "integer", minimum: 0 },
       },
       required: ["checkpointIndex"],
+    },
+  },
+  {
+    name: "studio_settle_run",
+    description:
+      "Settle (hide from active sidebar while keeping the saved run for analysis/reopening) or reopen a goal.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runId: { type: "string" },
+        settled: { type: "boolean", description: "Default true (settle). Set false to reopen." },
+      },
+      required: ["runId"],
     },
   },
   {
@@ -747,6 +765,10 @@ export async function handleToolCall(name, args = {}) {
     studio_report: {
       path: "report",
       fn: (e) => e.addDirectorReport(runId, args),
+    },
+    studio_settle_run: {
+      path: "settle",
+      fn: (e) => e.settleRun(runId, { settled: args.settled !== false }),
     },
     studio_rewind: {
       path: "rewind",
