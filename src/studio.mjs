@@ -1201,7 +1201,7 @@ export class Studio extends EventEmitter {
       detail,
       submissionId: this.current(run)?.id,
       options: [
-        { id: "accept", label: "Accept the result", effect: "Finishes the run and lets the builder deliver." },
+        { id: "accept", label: "Accept the result", effect: "Finishes this goal and lets the builder deliver." },
         { id: "back", label: "Send it back", effect: "Your note goes to the builder and every outcome is checked again.", needsText: true },
       ],
     });
