@@ -74,7 +74,7 @@ function labHeadline(studio, run, say) {
   if (running && running.status !== "done") return say("bad", "The lab check did not run", "The researcher has been told to fix it.");
   if (cp && !cp.trusted) return say("wait", "The checker is not trusted yet", cp.untrustedWhy);
   if (!L.focus) return say("work", "The researcher is framing the lab", "Talk it through in chat: what is this stage for, and how will you know?");
-  return say("work", L.focus.now, last);
+  return say("work", L.focus.now, "");
 }
 
 export const summary = (studio, run) => ({

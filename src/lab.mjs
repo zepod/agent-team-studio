@@ -870,13 +870,7 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
       this.decide(run, {
         kind: "milestone",
         title: `Milestone: ${ms.title}`,
-        detail: [
-          `Next step: ${ms.nextStep}`,
-          reviews.length ? `${reviews.length} reviewer${reviews.length > 1 ? "s" : ""}: ${reviews.map((r) => `${r.family} says ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[r.ready]}`).join("; ")}.` : "No reviewer answered.",
-          doubts.length && `Doubts: ${doubts.map((r) => r.summary).join(" ")}`,
-          askLead.length && `${askLead.length} finding${askLead.length > 1 ? "s are" : " is"} yours to decide.`,
-          `Known gaps: ${ms.knownGaps}`,
-        ].filter(Boolean).join("\n"),
+        detail: [`Next: ${ms.nextStep}`, `Known gaps: ${ms.knownGaps}`, askLead.length && `${askLead.length} finding${askLead.length > 1 ? "s are" : " is"} yours to decide.`].filter(Boolean).join("\n"),
         milestoneId: ms.id,
         blocking: false,
         options: [

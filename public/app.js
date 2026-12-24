@@ -286,10 +286,10 @@ function renderDecisions() {
       })
       .join("") +
       relayed
-        .map((d) => `<p class="relayed">An agent passed on your answer to "${esc(d.title)}": <b>${esc(d.options.find((o) => o.id === d.choice)?.label)}</b>. It quoted you: “${esc(d.quote)}” <button class="quiet" data-do="dispute" data-id="${esc(d.id)}" data-key="dispute-${esc(d.id)}">I did not say that</button></p>`)
+        .map((d) => `<p class="relayed"><span class="chip">From chat</span> ${esc(d.title)}: <b>${esc(d.options.find((o) => o.id === d.choice)?.label)}</b> <span class="muted">“${esc(d.quote)}”</span> <button class="quiet" data-do="dispute" data-id="${esc(d.id)}" data-key="dispute-${esc(d.id)}">I did not say that</button></p>`)
         .join("") +
       said
-        .map((r) => `<p class="relayed">The researcher recorded a decision of yours: <b>${esc(r.topic)}: ${esc(r.decision)}</b>${r.promiseId ? ", and made it a promise the lab check tests" : ""}. It quoted you: “${esc(r.quote)}” <button class="quiet" data-do="dispute-record" data-id="${esc(r.id)}" data-key="dispute-${esc(r.id)}">I did not say that</button></p>`)
+        .map((r) => `<p class="relayed"><span class="chip">From chat</span> <b>${esc(r.topic)}: ${esc(r.decision)}</b>${r.promiseId ? ' <span class="chip">promise</span>' : ""} <span class="muted">“${esc(r.quote)}”</span> <button class="quiet" data-do="dispute-record" data-id="${esc(r.id)}" data-key="dispute-${esc(r.id)}">I did not say that</button></p>`)
         .join(""),
   );
 }
@@ -309,23 +309,22 @@ function labProposal(d) {
 function compareBody(d) {
   return `<div class="variants">${d.variants
     .map((v) => `<section><h3>${esc(v.letter)}${v.name ? ` <span class="muted">${esc(v.name)}</span>` : ""}</h3>${evidence(v.artifacts)}</section>`)
-    .join("")}</div><p class="muted">Names and scores stay hidden until you pick. Say what you saw: it becomes a check the lab must learn.</p>`;
+    .join("")}</div>`;
 }
+
+const READY = { yes: "Ready", with_fixes: "Ready once fixed", no: "Not ready" };
+const ANSWERS = { fixed: "Fixed", disproved: "Disproved", accepted: "Known gap", for_lead: "Yours" };
 
 function milestoneBody(d) {
   const ms = state.run.lab.milestones.find((m) => m.id === d.milestoneId);
   if (!ms) return "";
   const cp = state.run.lab.checkpoints.find((c) => c.id === (ms.finalCheckpoint || ms.checkpointId));
-  const answers = { fixed: "Fixed", disproved: "Disproved", accepted: "Accepted as a gap", for_lead: "Yours to decide" };
-  return `<p>Commit ${commit(ms.commit)}. Claims:</p><ul>${ms.claims.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
-    ${ms.reviews
-      .filter((r) => r.status === "done")
-      .map((r) => `<details class="review" data-key="review-${esc(r.id)}" ${r.findings.some((f) => f.response?.answer === "for_lead") ? "open" : ""}><summary><b>${esc(r.family)}</b>, ${esc(r.lens)} lens: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[r.ready]}${r.approach === "doubtful" ? ", doubts the approach" : ""}${r.weak ? " (weaker: not fully independent)" : ""}</summary>
-        <p class="prose">${esc(r.summary)}</p>
-        <ul class="findings">${r.findings.map((f) => `<li class="sev-${esc(f.severity)}"><b>${esc(f.title)}</b> <span class="muted">${esc(f.kind)}, ${esc(f.severity)}</span><p class="prose">${esc(f.detail)}</p>${f.response ? `<p><b>${answers[f.response.answer]}${f.response.commit ? ` in ${commit(f.response.commit)}` : ""}.</b> ${esc(f.response.detail)}</p>` : ""}</li>`).join("")}</ul>
-        ${threadLink(r.link, "Open the reviewer's thread")}</details>`)
-      .join("")}
-    ${cp ? checkSummary(cp) : ""}`;
+  const reviews = ms.reviews.filter((r) => r.status === "done");
+  return `<ul class="claims">${ms.claims.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+    <div class="verdicts">${reviews.map((r) => `<span class="chip ${r.ready === "yes" ? "good" : r.ready === "no" ? "bad" : "warn"}" title="${esc(r.summary)}">${esc(r.family)} · ${READY[r.ready]}${r.approach === "doubtful" ? " · doubts approach" : ""}</span>`).join("")}</div>
+    ${reviews.map((r) => `<details class="review" data-key="review-${esc(r.id)}" ${r.findings.some((f) => f.response?.answer === "for_lead") ? "open" : ""}><summary>${esc(r.family)}: ${plural(r.findings.length, "finding")}${r.weak ? " · less independent" : ""}</summary><p class="prose">${esc(r.summary)}</p>
+      <ul class="findings">${r.findings.map((f) => `<li class="sev-${esc(f.severity)}"><b>${esc(f.title)}</b>${f.response ? ` <span class="chip ${f.response.answer === "for_lead" ? "warn" : ""}">${ANSWERS[f.response.answer]}${f.response.commit ? ` ${esc(f.response.commit.slice(0, 7))}` : ""}</span>` : ""}<p class="prose muted">${esc(f.detail)}</p>${f.response ? `<p class="prose">${esc(f.response.detail)}</p>` : ""}</li>`).join("")}</ul>${threadLink(r.link, "Open thread")}</details>`).join("")}
+    ${cp?.status === "done" && cp !== state.run.lab.checkpoints.findLast((c) => c.status === "done") ? scoreboard(cp) : ""}`;
 }
 
 const totalsOf = (cp) => {
@@ -335,23 +334,51 @@ const totalsOf = (cp) => {
   };
   return { dev: sum("dev"), heldOut: sum("heldOut") };
 };
+const share = (t) => (t ? (t.runs - t.failed) / t.runs : null);
 
-function checkSummary(cp, full = false) {
+function tile(label, held, total, tone = "") {
+  const pct = total ? Math.round((held / total) * 100) : 0;
+  return `<div class="tile ${tone}"><b>${held}<small>/${total}</small></b><span>${label}</span><i class="bar"><i style="width:${pct}%"></i></i></div>`;
+}
+
+/** Each checkpoint as a pair of bars: development and held-out pass rate. */
+function history(checkpoints) {
+  const done = checkpoints.filter((c) => c.status !== "checking").slice(-24);
+  if (done.length < 2) return "";
+  return `<div class="history" role="img" aria-label="Pass rate per lab check">${done
+    .map((c) => {
+      const t = totalsOf(c);
+      const dev = share(t.dev);
+      const held = share(t.heldOut);
+      const tip = `${c.id} ${c.commit.slice(0, 7)}: ${c.status !== "done" ? "did not run" : `${c.trusted ? "trusted" : "not trusted"}${dev != null ? `, ${Math.round(dev * 100)}% held` : ""}${held != null ? `, held-out ${Math.round(held * 100)}%` : ""}`}. ${c.note}`;
+      return `<span class="col ${c.status !== "done" ? "broke" : c.trusted ? "" : "untrusted"}" title="${esc(tip)}"><i class="dev" style="height:${dev == null ? 4 : Math.max(4, dev * 100)}%"></i>${held != null ? `<i class="held" style="height:${Math.max(4, held * 100)}%"></i>` : ""}</span>`;
+    })
+    .join("")}</div><p class="legend"><span class="key dev"></span>development <span class="key held"></span>held out <span class="muted">· older to newer</span></p>`;
+}
+
+function scoreboard(cp, full = false) {
   const t = totalsOf(cp);
-  const sorted = cp.lineup.filter((x) => x.sorted).length;
   const s = cp.sourcing;
-  const worse = (cp.changes || []).filter((c) => c.worse);
-  const better = (cp.changes || []).filter((c) => !c.worse);
-  return `<div class="check ${cp.trusted ? "trusted" : "untrusted"}">
-    <p><b>${cp.trusted ? "Trusted" : "Not trusted"}</b>: the checker sorted ${sorted} of ${cp.lineup.length} lineup examples right. ${cp.trusted ? "" : esc(cp.untrustedWhy)}</p>
-    <div class="numbers">${t.dev ? `<span><b>${t.dev.runs - t.dev.failed}/${t.dev.runs}</b> development runs held</span>` : ""}${t.heldOut ? `<span><b>${t.heldOut.runs - t.heldOut.failed}/${t.heldOut.runs}</b> held-out runs held</span>` : ""}${s?.total ? `<span><b>${s.sourced + s.taste + s.tuned}/${s.total}</b> numbers sourced${s.taste || s.tuned ? ` (${s.taste} taste, ${s.tuned} tuned)` : ""}</span>` : ""}</div>
-    ${worse.length ? `<p class="worse">Worse since ${esc(cp.since)}: ${worse.map((c) => `${esc(c.name)} ${c.split === "heldOut" ? "held-out " : ""}${c.from} → ${c.to}`).join("; ")}</p>` : ""}
-    ${better.length ? `<p class="better">Better since ${esc(cp.since)}: ${better.map((c) => `${esc(c.name)} ${c.split === "heldOut" ? "held-out " : ""}${c.from} → ${c.to}`).join("; ")}</p>` : ""}
-    ${s?.unsourced ? `<p class="muted">Not sourced: ${s.missing.map(esc).join(", ")}${s.unsourced > s.missing.length ? "…" : ""}</p>` : ""}
+  if (!cp.trusted)
+    return `<div class="board-warn"><b>Checker not trusted.</b> ${esc(cp.untrustedWhy)}</div>${full ? lineup(cp) : ""}`;
+  const gap = t.dev && t.heldOut && share(t.dev) - share(t.heldOut) > 0.15;
+  return `<div class="tiles">
+      ${t.dev ? tile("development runs", t.dev.runs - t.dev.failed, t.dev.runs) : ""}
+      ${t.heldOut ? tile("held-out runs", t.heldOut.runs - t.heldOut.failed, t.heldOut.runs, gap ? "warn" : "") : ""}
+      ${s?.total ? tile("numbers sourced", s.sourced + s.taste + s.tuned, s.total, s.unsourced ? "warn" : "") : ""}
+    </div>
+    ${gap ? '<p class="flag warn">Held-out results trail development: a sign of tuning to the seeds the researcher sees.</p>' : ""}
+    ${cp.changes?.length ? `<div class="deltas">${cp.changes.map((c) => `<span class="chip ${c.worse ? "bad" : "good"}">${c.worse ? "▼" : "▲"} ${esc(c.name)}${c.split === "heldOut" ? " held-out" : ""} ${c.from} → ${c.to}</span>`).join("")}</div>` : ""}
     ${evidence(cp.pictures)}
-    ${full ? `<details data-key="lineup-${esc(cp.id)}"><summary>Lineup and checks</summary><table class="lineup"><thead><tr><th>Example</th><th>Should</th><th>Did</th><th>Caught by</th></tr></thead><tbody>${cp.lineup.map((x) => `<tr class="${x.sorted ? "" : "wrong"}"><td>${esc(x.name)}</td><td>${x.expect}</td><td>${x.result}</td><td>${esc(x.failed.join(", "))}${x.target && !x.failed.includes(x.target) ? ` <span class="muted">(should be ${esc(x.target)})</span>` : ""}</td></tr>`).join("")}</tbody></table>
-      <table class="lineup"><thead><tr><th>Check</th><th>Development</th><th>Held out</th></tr></thead><tbody>${cp.checks.map((c) => `<tr><td>${esc(c.name)}</td><td>${c.dev ? `${c.dev.passed}/${c.dev.total}` : ""}</td><td>${c.heldOut ? `${c.heldOut.passed}/${c.heldOut.total}` : ""}</td></tr>`).join("")}</tbody></table></details>` : ""}
-  </div>`;
+    ${full ? lineup(cp) : ""}`;
+}
+
+function lineup(cp) {
+  const s = cp.sourcing;
+  return `<details data-key="lineup-${esc(cp.id)}"><summary>Lineup ${cp.lineup.filter((x) => x.sorted).length}/${cp.lineup.length} sorted · ${plural(cp.checks.length, "check")}${s?.unsourced ? ` · ${s.unsourced} unsourced` : ""}</summary>
+    <table class="lineup"><thead><tr><th>Example</th><th>Should</th><th>Did</th><th>Caught by</th></tr></thead><tbody>${cp.lineup.map((x) => `<tr class="${x.sorted ? "" : "wrong"}"><td>${esc(x.name)}</td><td>${x.expect}</td><td>${x.result}</td><td>${esc(x.failed.join(", "))}${x.target && !x.failed.includes(x.target) ? ` (should be ${esc(x.target)})` : ""}</td></tr>`).join("")}</tbody></table>
+    <table class="lineup"><thead><tr><th>Check</th><th>Development</th><th>Held out</th></tr></thead><tbody>${cp.checks.map((c) => `<tr><td>${esc(c.name)}</td><td>${c.dev ? `${c.dev.passed}/${c.dev.total}` : ""}</td><td>${c.heldOut ? `${c.heldOut.passed}/${c.heldOut.total}` : ""}</td></tr>`).join("")}</tbody></table>
+    ${s?.unsourced ? `<p class="muted">Unsourced: ${s.missing.map(esc).join(", ")}</p>` : ""}</details>`;
 }
 
 function renderLab() {
@@ -359,46 +386,47 @@ function renderLab() {
   if (!isLab(run)) return patch($("#lab"), "");
   const L = run.lab;
   const live = !run.settled && run.status !== "done";
-  const button = (action, label, extra = "") => (live ? `<button class="quiet" data-do="${action}" data-key="${action}" ${extra}>${label}</button>` : "");
+  const add = (action, label) => (live ? `<button class="quiet" data-do="${action}" data-key="${action}">${label}</button>` : "");
   const last = L.checkpoints.findLast((c) => c.status !== "checking");
   const running = L.checkpoints.at(-1)?.status === "checking" ? L.checkpoints.at(-1) : null;
   const promises = L.promises.filter((p) => p.status !== "retired");
   const marks = { held: "proven", broken: "failed", untested: "unproven" };
   const active = L.record.filter((r) => r.status === "active").reverse();
   const lenses = L.lenses.filter((l) => l.status !== "dropped");
-  const rules = L.rules.filter((r) => r.status !== "cut");
-  const cut = L.rules.filter((r) => r.status === "cut");
-  const list = (items, render, empty) => (items.length ? `<ul class="items">${items.map(render).join("")}</ul>` : `<p class="muted">${empty}</p>`);
+  const rows = (items, render) => `<ul class="rows">${items.map(render).join("")}</ul>`;
+  const trust = !last ? "" : last.status !== "done" ? '<span class="chip bad">Did not run</span>' : last.trusted ? '<span class="chip good">Trusted</span>' : '<span class="chip warn">Not trusted</span>';
+  const msTone = { passed: "good", returned: "bad", with_lead: "warn" };
+  const msWord = { reviewing: "In review", responding: "Answering review", recheck: "Rechecking fixes", with_lead: "Waiting for you", passed: "Passed", returned: "Sent back" };
   patch(
     $("#lab"),
     `<div class="focus">
-       ${L.focus ? `<h2>${esc(L.focus.now)}</h2><dl><dt>Done when</dt><dd>${esc(L.focus.doneWhen)}</dd><dt>Then</dt><dd>${esc(L.focus.unlocks)}</dd></dl>` : '<h2>No focus yet</h2><p class="muted">The researcher will agree with you what this stage is for.</p>'}
-       ${L.criteria.length ? `<ul class="criteria">${L.criteria.map((c) => `<li title="${esc(c.question)}"><b>${esc(c.name)}</b> ${esc(c.question)}</li>`).join("")}</ul>` : ""}
+       ${L.focus
+         ? `<small>Now</small><h2>${esc(L.focus.now)}</h2><p><span class="muted">Done when</span> ${esc(L.focus.doneWhen)}</p><p><span class="muted">Then</span> ${esc(L.focus.unlocks)}</p>`
+         : '<small>Now</small><h2 class="muted">Framing the lab with you in chat</h2>'}
+       ${L.criteria.length ? `<div class="chips">${L.criteria.map((c) => `<span class="chip" title="${esc(c.question)}">${esc(c.name)}</span>`).join("")}</div>` : ""}
      </div>
-     <section class="lab-block"><div class="heading"><h2>Lab check</h2><span class="muted">${running ? `Running on ${commit(running.commit)}` : last ? `${esc(last.id)} on ${commit(last.commit)}, ${ago(last.at)}` : L.command ? "Not run yet" : "None agreed yet"}</span></div>
-       ${last?.status === "done" ? checkSummary(last, true) : last ? `<p class="worse">${last.status === "failed" ? "The lab check exited with an error" : "Studio could not run or read the lab check"} on ${commit(last.commit)}.</p><pre>${esc(last.tail)}</pre>` : ""}
-       ${last ? `<p class="muted">${esc(last.note)}</p>` : ""}
-       <p class="muted">Held-out set: ${L.heldOut.length ? `${plural(L.heldOut.length, "seed")}, hidden from the researcher` : "none. Without one, good numbers may only mean the model was tuned to the seeds it sees."} ${button("lab-heldout", L.heldOut.length ? "Change" : "Set one")}</p>
-       ${L.checkpoints.length > 1 ? `<details data-key="checks-old"><summary>Earlier checks (${L.checkpoints.length - 1})</summary><ul class="items">${L.checkpoints.slice(0, -1).reverse().map((c) => { const t = totalsOf(c); return `<li>${esc(c.id)} ${commit(c.commit)} ${ago(c.at)}: ${c.status !== "done" ? "did not run" : c.trusted ? "trusted" : "not trusted"}${t.dev ? `, ${t.dev.runs - t.dev.failed}/${t.dev.runs} held` : ""}${t.heldOut ? `, held-out ${t.heldOut.runs - t.heldOut.failed}/${t.heldOut.runs}` : ""}. <span class="muted">${esc(clip(c.note, 140))}</span></li>`; }).join("")}</ul></details>` : ""}
+     <section class="lab-block"><div class="heading"><h2>Lab check ${trust}</h2><span class="muted">${running ? `Running on ${commit(running.commit)}…` : last ? `${esc(last.id)} · ${commit(last.commit)} · ${ago(last.at)}` : L.command ? "Not run yet" : "No command agreed"}</span></div>
+       ${last?.status === "done" ? scoreboard(last, true) : last ? `<pre>${esc(last.tail)}</pre>` : ""}
+       ${history(L.checkpoints)}
+       <div class="row"><span class="chip ${L.heldOut.length ? "" : "warn"}">${L.heldOut.length ? `${L.heldOut.length} held-out seeds, hidden` : "No held-out set"}</span>${add("lab-heldout", L.heldOut.length ? "Change" : "Set one")}</div>
      </section>
      <div class="lab-grid">
-       <section class="lab-block"><div class="heading"><h2>Promises</h2>${button("lab-promise", "Add a promise")}</div>
-         ${list(promises, (p) => `<li class="promise is-${p.status}">${icon(marks[p.status] || "unproven", p.status)}<span class="grow"><b>${esc(p.text)}</b><small>${{ held: "Holds", broken: `Broke at ${esc(p.brokeAt)}`, untested: "Not tested yet" }[p.status]}${p.value ? `: ${esc(p.value)}` : ""}. Test: ${esc(p.test)}${p.by === "relayed" ? ". Relayed from chat" : ""}</small></span>${live ? `<button class="quiet" data-do="lab-retire" data-id="${esc(p.id)}" data-text="${esc(p.text)}" data-key="retire-${esc(p.id)}">Give up</button>` : ""}</li>`, "Nothing is promised yet. A promise is something that must keep holding while the lab changes everything else.")}
+       <section class="lab-block"><div class="heading"><h2>Promises</h2>${add("lab-promise", "+ Add")}</div>
+         ${promises.length ? rows(promises, (p) => `<li class="promise is-${p.status}" title="Test: ${esc(p.test)}">${icon(marks[p.status] || "unproven", p.status)}<span class="grow">${esc(p.text)}</span>${p.value ? `<span class="chip ${p.status === "broken" ? "bad" : ""}">${esc(p.value)}</span>` : ""}${live ? `<button class="quiet" data-do="lab-retire" data-id="${esc(p.id)}" data-text="${esc(p.text)}" data-key="retire-${esc(p.id)}" aria-label="Give up ${esc(p.text)}">×</button>` : ""}</li>`) : '<p class="muted">None yet</p>'}
        </section>
-       <section class="lab-block"><div class="heading"><h2>Decided</h2>${button("lab-record", "Record a decision")}</div>
-         ${list(active.slice(0, 8), (r) => `<li><b>${esc(r.topic)}</b>: ${esc(r.decision)}${r.why ? ` <span class="muted">${esc(r.why)}</span>` : ""}<small>${r.by === "relayed" ? "Relayed from chat" : "You"}, ${ago(r.at)}</small></li>`, "Decisions you make in chat or here are kept, so nobody has to remember them.")}
-         ${active.length > 8 ? `<details data-key="decided-more"><summary>${active.length - 8} more</summary><ul class="items">${active.slice(8).map((r) => `<li><b>${esc(r.topic)}</b>: ${esc(r.decision)}</li>`).join("")}</ul></details>` : ""}
+       <section class="lab-block"><div class="heading"><h2>Decided</h2>${add("lab-record", "+ Add")}</div>
+         ${active.length ? rows(active.slice(0, 6), (r) => `<li><span class="grow"><b>${esc(r.topic)}</b> ${esc(r.decision)}</span>${r.by === "relayed" ? '<span class="chip" title="Relayed from chat">chat</span>' : ""}</li>`) : '<p class="muted">None yet</p>'}
+         ${active.length > 6 ? `<details data-key="decided-more"><summary>${active.length - 6} more</summary>${rows(active.slice(6), (r) => `<li><span class="grow"><b>${esc(r.topic)}</b> ${esc(r.decision)}</span></li>`)}</details>` : ""}
        </section>
      </div>
-     ${lenses.length ? `<section class="lab-block"><h2>By eye</h2>${list(lenses, (l) => `<li><b>“${esc(l.observation)}”</b><small>${{ open: "The researcher has to turn this into a check", named: `Will be the check ${esc(l.check)}, with ${esc(l.badExample)} as the bad example${l.problem ? `. ${esc(l.problem)}` : ""}`, covered: `Now the check ${esc(l.check)}, since ${esc(l.coveredAt)}` }[l.status]}${l.picked ? `. You picked ${esc(l.picked)}` : ""}</small>${live && l.status !== "covered" ? `<button class="quiet" data-do="lab-lens-drop" data-id="${esc(l.id)}" data-key="lens-drop-${esc(l.id)}">Needs no check</button>` : ""}</li>`, "")}</section>` : ""}
-     ${L.milestones.length ? `<section class="lab-block"><h2>Milestones</h2>${list([...L.milestones].reverse(), (m) => `<li><b>${esc(m.title)}</b><small>${{ reviewing: "Reviewers are reading it", responding: "The researcher is answering the reviewers", recheck: "Checking the fixes", with_lead: "Waiting for you above", passed: `Passed ${m.decidedAt ? ago(m.decidedAt) : ""}`, returned: `Sent back${m.leadNote ? `: ${esc(m.leadNote)}` : ""}` }[m.status]}. ${commit(m.commit)}. ${m.reviews.filter((r) => r.status === "done").map((r) => `${esc(r.family)}: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[r.ready]}`).join(", ")}</small></li>`, "")}</section>` : ""}
-     <details class="lab-block" data-key="notebook-rest"><summary><h2>Notebook</h2> <span class="muted">${plural(L.references.length, "reference")}, ${plural(L.rules.length, "rule")}, ${plural(L.candidates.length, "candidate")}, ${plural(L.findings.length, "finding")}</span></summary>
-       <h3>What we learned</h3>${list(L.findings.slice(-10).reverse(), (f) => `<li><b>${esc(f.title)}</b><small>${esc(f.measured)} (from ${esc(f.basis)}), ${ago(f.at)}</small></li>`, "Nothing recorded yet.")}
-       <h3>Rules</h3>${list(rules, (r) => `<li><b>${esc(r.name)}</b> <span class="muted">${r.status === "kept" ? "Kept" : "Trying"}</span><small>${esc(r.purpose)}${r.ablation ? ` Without it: ${esc(r.ablation)}` : ""}</small></li>`, "No rules yet.")}
-       ${cut.length ? `<p class="muted">Cut: ${cut.map((r) => `${esc(r.name)} (${esc(r.reason)})`).join("; ")}</p>` : ""}
-       ${L.candidates.length ? `<h3>Candidates</h3>${list(L.candidates, (c) => `<li><b>${esc(c.name)}</b> <span class="muted">${esc(c.status)}</span><small>${esc(c.idea)}${c.why ? ` ${esc(c.why)}` : ""}</small></li>`, "")}` : ""}
-       <h3>References</h3>${list(L.references, (r) => `<li><b>${esc(r.title)}</b> <span class="muted">${esc(r.type)}, ${esc(r.id)}</span><small>${/^https?:\/\//.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener noreferrer">${esc(clip(r.source, 80))}</a>` : esc(r.source)}. ${esc(r.supports)}${r.numbers.length ? ` ${r.numbers.map((n) => `${esc(n.name)} ${esc(n.value)}`).join("; ")}` : ""}</small>${evidence(r.files)}</li>`, "None yet. The researcher gathers them before inventing rules.")}
-       <p><a href="/api/runs/${encodeURIComponent(run.id)}/notebook" target="_blank" rel="noopener">The whole notebook as Markdown</a></p>
+     ${lenses.length ? `<section class="lab-block"><h2>By eye</h2>${rows(lenses, (l) => `<li><span class="grow">“${esc(l.observation)}”</span><span class="chip ${l.status === "covered" ? "good" : "warn"}" title="${esc(l.check ? `${l.badExample} must fail ${l.check}${l.problem ? `. ${l.problem}` : ""}` : "")}">${{ open: "Needs a check", named: "Check proposed", covered: `Check: ${esc(l.check)}` }[l.status]}</span>${live && l.status !== "covered" ? `<button class="quiet" data-do="lab-lens-drop" data-id="${esc(l.id)}" data-key="lens-drop-${esc(l.id)}" title="It needs no check">×</button>` : ""}</li>`)}</section>` : ""}
+     ${L.milestones.length ? `<section class="lab-block"><h2>Milestones</h2>${rows([...L.milestones].reverse(), (m) => `<li><span class="grow">${esc(m.title)}</span>${m.reviews.filter((r) => r.status === "done").map((r) => `<span class="dot ${r.ready === "yes" ? "good" : r.ready === "no" ? "bad" : "warn"}" title="${esc(r.family)}: ${READY[r.ready]}"></span>`).join("")}<span class="chip ${msTone[m.status] || ""}">${msWord[m.status]}</span></li>`)}</section>` : ""}
+     <details class="lab-block" data-key="notebook-rest"><summary><h2>Notebook</h2><span class="chips"><span class="chip">${plural(L.references.length, "reference")}</span><span class="chip">${plural(L.rules.filter((r) => r.status !== "cut").length, "rule")}</span><span class="chip">${plural(L.findings.length, "finding")}</span></span></summary>
+       ${L.findings.length ? `<h3>Learned</h3>${rows(L.findings.slice(-8).reverse(), (f) => `<li><span class="grow"><b>${esc(f.title)}</b><small>${esc(f.measured)}</small></span><span class="chip">${esc(f.basis)}</span></li>`)}` : ""}
+       ${L.rules.length ? `<h3>Rules</h3>${rows(L.rules, (r) => `<li title="${esc(r.ablation || r.reason || "")}"><span class="grow"><b>${esc(r.name)}</b><small>${esc(r.purpose)}</small></span><span class="chip ${{ kept: "good", cut: "bad" }[r.status] || ""}">${r.status}</span></li>`)}` : ""}
+       ${L.candidates.length ? `<h3>Candidates</h3>${rows(L.candidates, (c) => `<li><span class="grow"><b>${esc(c.name)}</b><small>${esc(c.idea)}</small></span><span class="chip ${c.status === "leading" ? "good" : ""}">${esc(c.status)}</span></li>`)}` : ""}
+       ${L.references.length ? `<h3>References</h3>${rows(L.references, (r) => `<li><span class="grow"><b>${/^https?:\/\//.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>` : esc(r.title)}</b><small>${esc(r.supports)}${r.numbers.length ? ` · ${r.numbers.map((n) => `${esc(n.name)} ${esc(n.value)}`).join(" · ")}` : ""}</small>${evidence(r.files)}</span><span class="chip">${esc(r.id)}</span></li>`)}` : ""}
+       <p><a href="/api/runs/${encodeURIComponent(run.id)}/notebook" target="_blank" rel="noopener">Full notebook (Markdown)</a></p>
      </details>`,
   );
 }
@@ -414,17 +442,16 @@ function renderLabTeam() {
   const turn = stopped ? "" : run.decisions.some((d) => d.status === "open" && d.blocking) ? "lead" : checking ? "check" : ms?.status === "reviewing" ? "reviewers" : "builder";
   const reading = ms?.reviews.filter((r) => ["launching", "reading"].includes(r.status)) || [];
   const lastReview = L.milestones.flatMap((m) => m.reviews).filter((r) => r.status === "done").at(-1);
-  const quiet = researcher?.quietUntil && Date.parse(researcher.quietUntil) > Date.now();
   const node = (id, name, who, now, foot = "") => `<li class="${turn === id ? "turn" : ""}"><b>${name}</b><small>${esc(who)}</small><p>${now}</p><footer>${foot}</footer></li>`;
   const reviewers = config.reviewers?.length ? config.reviewers.join(", ") : config.critic || "Another model";
   patch(
     $("#team"),
-    `<div class="heading"><h2>Team</h2><span class="muted">${{ lead: "Your turn", check: "Studio's turn", reviewers: "The reviewers' turn", builder: "The researcher's turn" }[turn] || (run.status === "done" ? "Closed" : "Stopped")}</span></div>
+    `<div class="heading"><h2>Team</h2></div>
      <ol class="map">
-      ${node("builder", "Researcher", researcher?.model || config.builder || "Any model", turn === "builder" ? esc(researcher?.doing || (L.focus ? "Exploring" : "Framing the lab with you")) : "Waiting", researcher ? `<span>${run.silent ? "Quiet since" : "Last seen"} ${ago(researcher.lastSeenAt)}${quiet ? ", long job announced" : ""}</span>${threadLink(researcher.link, "Open thread")}` : "<span>Not connected yet</span>")}
-      ${node("check", "Lab check", L.command ? "Run by Studio on a clean copy" : "None agreed", checking ? "Running" : L.checkpoints.length ? `${plural(L.checkpoints.length, "checkpoint")} so far` : "Runs at each checkpoint")}
-      ${node("reviewers", "Reviewers", reading.length ? reading.map((r) => r.model || "Any model").join(", ") : lastReview?.model || reviewers, reading.length ? `${plural(reading.length, "reviewer")} reading "${esc(clip(ms.title, 60))}"` : lastReview ? `Last: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[lastReview.ready]}` : "Start fresh at each milestone", reading.map((r) => threadLink(r.link, "Open")).join(" "))}
-      ${node("lead", "You", "Lead", asked ? "Something is waiting above" : "Talk in chat. Decisions are kept")}
+      ${node("builder", "Researcher", researcher?.model || config.builder || "Any model", turn === "builder" ? esc(researcher?.doing || (L.focus ? "Exploring" : "Framing")) : "Waiting", researcher ? `<span>${ago(researcher.lastSeenAt)}</span>${threadLink(researcher.link, "Open")}` : "<span>Starting</span>")}
+      ${node("check", "Lab check", "Studio", checking ? "Running" : `${L.checkpoints.length} run${L.checkpoints.length === 1 ? "" : "s"}`)}
+      ${node("reviewers", "Reviewers", reading.length ? reading.map((r) => r.model || "Any").join(", ") : reviewers, reading.length ? "Reading" : lastReview ? READY[lastReview.ready] : "At milestones", reading.map((r) => threadLink(r.link, "Open")).join(" "))}
+      ${node("lead", "You", "Lead", asked ? "Waiting above" : "—")}
      </ol>`,
   );
 }
