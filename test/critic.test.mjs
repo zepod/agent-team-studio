@@ -471,4 +471,43 @@ test("nothing starts during a pause, even when a launch fails or lands late", as
   await ctx.agent(`${url}/outbox-done`, { key, itemId: third.id, ok: true, threadId: "late-critic" });
   assert.ok(run.outbox.some((i) => i.kind === "interrupt" && i.threadId === "late-critic"), "a thread that opened anyway is stopped");
 });
+
+test("whatever is refused at whatever point, memory and disk agree", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { id, run, url } = await agreed(ctx);
+  const long = "x".repeat(5000);
+  const agree = (what) => assert.deepEqual(JSON.parse(JSON.stringify(run)), JSON.parse(fs.readFileSync(path.join(ctx.runsDir, id, "run.json"), "utf8")), what);
+  const sub = await submit(ctx, url, run);
+  const key = ctx.studio.dispatcherKey();
+  await ctx.agent("/api/outbox/claim", { key });
+  const item = run.outbox.find((i) => i.kind === "launch_critic");
+  // The three the critic found.
+  await ctx.agent(`${url}/outbox-done`, { key, itemId: item.id, ok: true, threadId: long }, 400);
+  assert.equal(item.state, "claimed", "the same object is put back, not a copy");
+  agree("outbox-done");
+  await ctx.agent(`${url}/task`, { title: "Look", kind: "scout", doneWhen: "A page of findings", status: "active", threadId: "s", model: long }, 400);
+  agree("task");
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.lead(`${url}/resume`, { note: long }, 400);
+  assert.equal(run.status, "paused");
+  agree("resume");
+  await ctx.lead(`${url}/resume`, {});
+  assert.equal(run.submissions[0], sub);
+  // Every action, with every field broken in turn, and with a disk that fails at the last moment.
+  const fields = ["threadId", "model", "link", "doing", "title", "text", "note", "reason", "question", "plan", "outcomes", "claims", "options", "itemId", "decisionId", "token"];
+  const good = { title: "A title", kind: "scout", doneWhen: "It is done", status: "active", text: "Some words", plan: "Do something", reason: "A long enough reason here", outcomes, question: "Which one first?", why: "They cost the same to do.", options: [{ id: "a", label: "A", effect: "Starts with A" }, { id: "b", label: "B", effect: "Starts with B" }], recommended: "a", idea: "x", threadId: "someone", key, itemId: item.id, ok: true };
+  const actions = ["next", "task", "ask", "risk", "report", "outcomes", "tell", "explore", "outbox-done", "fresh-start", "replace-builder", "pause", "resume"];
+  for (const action of actions) {
+    for (const field of fields) {
+      if (["next", "pause", "resume", "replace-builder", "fresh-start"].includes(action) && !["threadId", "model", "link", "doing", "note", "reason"].includes(field)) continue;
+      await ctx.lead(`${url}/${action}`, { ...good, [field]: long + long }, null);
+      agree(`${action} with a bad ${field}`);
+    }
+    const store = ctx.studio.store;
+    ctx.studio.store = () => { throw new Error("disk full"); };
+    await ctx.lead(`${url}/${action}`, good, null);
+    ctx.studio.store = store;
+    agree(`${action} on a full disk`);
+  }
+});
 });

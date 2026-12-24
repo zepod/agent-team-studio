@@ -356,7 +356,7 @@ export function createServer({
         }
         const act = Object.hasOwn(ACTIONS, action || "") && ACTIONS[action];
         if (!act) throw new StudioError("Not found", 404);
-        return sendJson(res, 200, await act(studio, id, body, actor));
+        return sendJson(res, 200, await studio.guard(id, () => act(studio, id, body, actor)));
       }
 
       if (req.method === "GET" && !url.pathname.startsWith("/api/")) {

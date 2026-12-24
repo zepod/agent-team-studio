@@ -67,6 +67,20 @@ const threadIdOf = (value) => {
   return id.startsWith("t3-thread://") ? decodeURIComponent(id.split("/").slice(4).join("/")) : id;
 };
 
+/** Makes target equal to source while keeping the objects others may hold, matched by id. */
+function mend(target, source) {
+  const both = (a, b) => a && b && typeof a === "object" && typeof b === "object" && Array.isArray(a) === Array.isArray(b);
+  if (Array.isArray(target)) {
+    const known = new Map(target.filter((x) => x?.id).map((x) => [x.id, x]));
+    const items = source.map((x) => (both(known.get(x?.id), x) ? mend(known.get(x.id), x) : x));
+    target.splice(0, target.length, ...items);
+    return target;
+  }
+  for (const key of Object.keys(target)) if (!(key in source)) delete target[key];
+  for (const [key, value] of Object.entries(source)) target[key] = both(target[key], value) ? mend(target[key], value) : value;
+  return target;
+}
+
 export class Studio extends EventEmitter {
   constructor({ config, recipes = {}, runsDir, env = process.env, call = callT3, timers = true }) {
     super();
@@ -139,8 +153,25 @@ export class Studio extends EventEmitter {
     }
   }
 
+  /** A call that fails leaves no trace: the run goes back to what was last saved. */
+  guard(id, work) {
+    const undo = (error) => {
+      const run = this.runs.get(id);
+      const file = run && !run.legacy && path.join(this.dir(run), "run.json");
+      if (file && fs.existsSync(file)) mend(run, readJson(file));
+      throw error;
+    };
+    try {
+      const result = work();
+      return result instanceof Promise ? result.catch(undo) : result;
+    } catch (error) {
+      return undo(error);
+    }
+  }
+
   /** Serialises changes that wait on Git or the disk, per run. */
-  exclusive(id, work) {
+  exclusive(id, change) {
+    const work = () => this.guard(id, change);
     const next = (this.queues.get(id) || Promise.resolve()).then(work, work);
     this.queues.set(id, next.catch(() => {}));
     return next;
@@ -1609,6 +1640,7 @@ export class Studio extends EventEmitter {
             item.state = "claimed";
             item.claimUntil = new Date(Date.now() + LEASE).toISOString();
             this.vouch(run, item);
+            this.save(run);
             try {
               const result = await this.call(item.tool, item.args, this.env);
               this.bridgeBroken = "";
