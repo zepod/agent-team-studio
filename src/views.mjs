@@ -72,7 +72,7 @@ export function detail(studio, run) {
     ...rest,
     headline: headline(studio, run),
     outcomes: run.outcomes.map((o) => ({ ...o, locked: !studio.stageOpen(run, o.stage), weakReason: weakReason(o.proof) })),
-    submissions: submissions.slice(-12).map(({ token, key, ...s }) => s),
+    submissions: submissions.filter((s, i) => i >= submissions.length - 12 || run.outcomes.some((o) => o.proof?.submissionId === s.id)).map(({ token, key, ...s }) => s),
     decisions: decisions
       .filter((d) => d.status === "open" || d.status === "answered")
       .slice(-30)
@@ -83,7 +83,7 @@ export function detail(studio, run) {
       route: studio.route(),
       wake: wakeItem?.state || "",
       failed: outbox.filter((i) => i.state === "failed").map((i) => ({ id: i.id, kind: i.kind, error: i.error })),
-      error: studio.webhookError || (studio.route() === "none" ? studio.bridgeBroken : "") || "",
+      error: { webhook: studio.webhookError, none: studio.bridgeBroken }[studio.route()] || "",
     },
     silent: studio.silent(run),
     criticPlan: studio.config.critic

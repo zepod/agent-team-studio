@@ -31,11 +31,13 @@ export function headOf(dir) {
   }
 }
 
-/** Changed files that the check command names, or that sit beside a file it names. */
+const TEST_FILES = /(^|\/)(tests?|specs?|__tests__|\.github)\/|[._-](test|spec)s?\.[^/]+$|(^|\/)(test_[^/]+|conftest\.py|package\.json|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|cargo\.toml|makefile|justfile|go\.mod|(jest|vitest|playwright)\.config\.[^/]+|[^/]+\.(csproj|sln|props|targets))$/i;
+
+/** Changed files that can alter what the check does: files it names, their folders, and tests or build settings. */
 export function touchedByCommand(files, command = "") {
   const named = command.replaceAll("\\", "/").match(/[\w./-]+/g)?.filter((t) => /[./]/.test(t) && !t.startsWith("-") && !/^\.*$/.test(t)) || [];
   const scope = named.flatMap((t) => (t.includes("/") ? [t, t.slice(0, t.lastIndexOf("/"))] : [t])).filter(Boolean);
-  return scope.length ? files.filter((f) => inScope(f, scope)) : [];
+  return files.filter((f) => TEST_FILES.test(f) || (scope.length && inScope(f, scope)));
 }
 
 export async function isRepo(dir) {

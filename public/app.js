@@ -165,6 +165,8 @@ function renderStatus() {
        ${run.silent ? '<button class="primary" data-do="replace" data-key="replace-now">Replace the builder</button>' : ""}
        ${run.settled && !run.legacy ? '<button data-do="reopen" data-key="reopen">Reopen</button>' : ""}
      </div>
+     ${!run.legacy && run.delivery.error ? `<p class="note">${esc(run.delivery.error)}. Threads are not being started or woken until that works again.</p>` : ""}
+     ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}
      ${noRoute ? `<div class="note"><p>Studio cannot open T3 threads by itself right now. Start one and paste this:</p><p><code>Use Agent Team Studio. You are the builder for run ${esc(run.id)}. Call studio_next first.</code></p></div>` : ""}
      <details data-key="goal-text"><summary>The goal${run.checkCommand ? " and the agreed check" : ""}</summary><p class="prose">${esc(run.goal)}</p>${run.checkCommand ? `<p>Studio runs <code>${esc(run.checkCommand)}</code> on every submitted commit.</p>` : ""}${run.invariants?.length ? `<p>Always true:</p><ul>${run.invariants.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}</details>`,
   );
@@ -184,6 +186,7 @@ function proposal(decision) {
   const gone = changing ? state.run.outcomes.filter((o) => !decision.proposal.outcomes.some((p) => p.id === o.id)) : [];
   const command = decision.proposal.checkCommand;
   return `<ol class="proposal">${rows.join("")}</ol>
+    ${decision.proposal.team === "solo" ? "<p>There is no critic on this goal. You judge each submission yourself.</p>" : ""}
     ${gone.length ? `<p>Would be dropped: ${gone.map((o) => esc(o.title)).join("; ")}</p>` : ""}
     <p>${command ? `On every submission Studio runs <code>${esc(command)}</code> on this PC.` : "No automatic check was proposed. Only the critic and you will judge the work."}${"usualCheck" in decision.proposal ? ` <b>${decision.proposal.usualCheck ? `Your usual check is <code>${esc(decision.proposal.usualCheck)}</code>.` : "This command is new, so read it before you agree."}</b>` : ""}</p>
     ${decision.proposal.repoPath.toLowerCase() === state.config.repoPath.toLowerCase() ? "" : `<p>Works in <code>${esc(decision.proposal.repoPath)}</code>, not your usual project.</p>`}`;
@@ -199,13 +202,14 @@ function renderDecisions() {
     open
       .map((d) => {
         const sub = run.submissions.find((s) => s.id === d.submissionId);
+        const shown = d.kind !== "ready" ? [] : [...new Map(run.outcomes.flatMap((o) => run.submissions.find((s) => s.id === o.proof?.submissionId)?.artifacts.filter((a) => o.proof.artifactIds.includes(a.id)) || []).map((a) => [a.id, a])).values()];
         const weak = d.kind === "ready" ? run.outcomes.filter((o) => o.weakReason) : [];
         return `<article class="decision"><h2>${esc(d.title)}</h2>
           ${d.disputed ? '<p class="muted">You took back the relayed answer, so this is open again.</p>' : ""}
           ${d.detail ? `<p class="prose">${esc(d.detail)}</p>` : ""}
           ${d.proposal ? proposal(d) : ""}
           ${d.kind === "judge" && sub ? `${evidence(sub.artifacts)}<p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>` : ""}
-          ${d.kind === "ready" && sub ? `<p>Accepting covers commit ${commit(sub.commit)}, exactly as it was checked.</p>${evidence(sub.artifacts)}` : ""}
+          ${d.kind === "ready" && sub ? `<p>Accepting covers commit ${commit(sub.commit)}, with the evidence for every outcome below.</p>${evidence(shown)}` : ""}
           ${weak.length ? `<p>${plural(weak.length, "outcome")} rest${weak.length === 1 ? "s" : ""} on weaker proof. ${esc(weak[0].weakReason)}</p>` : ""}
           <div class="options">${d.options
             .map((o) => `<button data-do="answer" data-id="${esc(d.id)}" data-choice="${esc(o.id)}" data-needs="${o.needsText ? 1 : ""}" data-key="${esc(d.id + o.id)}" class="${o.id === d.recommended ? "recommended" : ""}"><span>${esc(o.label)}${o.id === d.recommended ? ' <em>Recommended</em>' : ""}</span><small>${esc(o.effect)}</small></button>`)
@@ -227,7 +231,7 @@ function renderDigest() {
   if (!run || run.legacy) return patch($("#digest"), "");
   const since = state.since[run.id];
   const judged = run.events.findLast((e) => ["judged", "check_failed"].includes(e.type))?.at || "";
-  const news = run.events.filter((e) => (e.type !== "submitted" || e.at > judged) && NEWS.has(e.type) && e.by !== "lead" && (!since || e.at > since)).reverse();
+  const news = run.events.filter((e) => (e.type !== "submitted" || e.at > judged) && NEWS.has(e.type) && (e.by !== "lead" || e.type === "fresh_start") && (!since || e.at > since)).reverse();
   if (!news.length) return patch($("#digest"), "");
   const shown = state.allNews ? news : news.slice(0, 5);
   patch(
@@ -240,7 +244,7 @@ function renderDigest() {
 
 function outcomeLine(o) {
   if (o.status === "proven")
-    return `Confirmed on ${commit(o.proof.commit) || "the submitted files"} by ${{ lead: "you", check: "the agreed check" }[o.proof.by] || esc(o.proof.model)}, ${ago(o.proof.at)}`;
+    return `Confirmed on ${commit(o.proof.commit) || "the submitted files"} by ${{ lead: "you", check: "the agreed check" }[o.proof.by] || esc(o.proof.model)}, ${ago(o.proof.at)}${o.weakReason ? ". Weaker proof" : ""}`;
   if (o.status === "recheck") return `Needs another look. ${esc(o.staleReason)}`;
   if (o.locked && !o.finding) return "Counts only once everything above is proven";
   if (o.status === "claimed") return "Marked done by the team itself";
@@ -250,7 +254,7 @@ function outcomeLine(o) {
 
 function renderOutcomes() {
   const { run } = state;
-  if (!run?.outcomes.length || run.status === "agreeing") return patch($("#outcomes"), "");
+  if (!run?.outcomes.length || (!run.legacy && !run.agreedAt)) return patch($("#outcomes"), "");
   const stages = Object.keys(STAGES).filter((s) => run.outcomes.some((o) => o.stage === s));
   const proven = run.outcomes.filter((o) => o.status === "proven").length;
   const words = { proven: "Proven", failed: "Did not hold up", recheck: "Needs another look", unproven: "Not proven", claimed: "Self-reported", locked: "Not started" };
@@ -264,7 +268,7 @@ function renderOutcomes() {
              .filter((o) => o.stage === stage)
              .map((o) => {
                const look = o.locked && o.status === "unproven" ? "locked" : o.status;
-               const review = run.reviews?.findLast((r) => r.findings.some((f) => f.outcomeId === o.id));
+               const review = run.reviews?.findLast((r) => (run.legacy || r.attempt === run.attempts.length) && r.findings.some((f) => f.outcomeId === o.id));
                const finding = review?.findings.find((f) => f.outcomeId === o.id);
                const sub = run.submissions?.find((s) => s.id === review?.submissionId);
                const files = sub?.artifacts.filter((a) => (finding.artifactIds.length ? finding.artifactIds : sub.claims.find((c) => c.outcomeId === o.id).artifactIds).includes(a.id)) || [];
@@ -288,8 +292,8 @@ function lastSubmission() {
   if (!sub) return "";
   const review = state.run.reviews.find((r) => r.submissionId === sub.id);
   const check = !sub.check ? "The agreed check is running." : { passed: `The agreed check passed in ${Math.max(1, sub.check.seconds)} s.`, failed: "The agreed check failed.", blocked: "Studio could not run the agreed check.", none: "There is no automatic check." }[sub.check.status];
-  return `<details class="submission" data-key="submission"><summary>Latest submission ${commit(sub.commit)}, ${ago(sub.at)}. ${check}</summary>
-    <div><p class="prose">${esc(sub.summary)}</p><p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>${sub.checkTouched?.length ? `<p><b>This change edits what the check runs</b>, so a pass proves less: ${sub.checkTouched.slice(0, 5).map((f) => `<code>${esc(f)}</code>`).join(", ")}</p>` : ""}${review?.biggestProblem ? `<p><b>Biggest problem, per the critic.</b> ${esc(review.biggestProblem)}</p>` : ""}${sub.check?.tail ? `<pre>${esc(sub.check.tail)}</pre>` : ""}${evidence(sub.artifacts)}</div></details>`;
+  return `<details class="submission" data-key="submission"><summary>Latest submission ${commit(sub.commit)}, ${ago(sub.at)}${!state.run.legacy && sub.attempt !== state.run.attempts.length ? ", from the earlier approach" : ""}. ${check}</summary>
+    <div><p class="prose">${esc(sub.summary)}</p><p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>${sub.checkTouched?.length ? `<p><b>This change edits tests or files the check runs</b>, so a pass proves less: ${sub.checkTouched.slice(0, 5).map((f) => `<code>${esc(f)}</code>`).join(", ")}</p>` : ""}${review?.biggestProblem ? `<p><b>Biggest problem, per the critic.</b> ${esc(review.biggestProblem)}</p>` : ""}${sub.check?.tail ? `<pre>${esc(sub.check.tail)}</pre>` : ""}${evidence(sub.artifacts)}</div></details>`;
 }
 
 function renderTeam() {
@@ -299,10 +303,10 @@ function renderTeam() {
   const scouts = run.members.filter((m) => m.role === "scout" && !m.leftAt);
   const sub = run.submissions.at(-1);
   const active = run.tasks.find((t) => t.kind === "build" && t.status === "active");
-  const asked = run.decisions.some((d) => d.status === "open" && d.blocking);
   const stopped = ["paused", "done"].includes(run.status);
+  const asked = !stopped && run.decisions.some((d) => d.status === "open" && d.blocking);
   const turn = stopped ? "" : asked ? "lead" : sub?.status === "checking" ? "check" : sub?.status === "review" ? "critic" : "builder";
-  const last = run.reviews.findLast((r) => r.by === "critic");
+  const last = run.reviews.findLast((r) => r.by === "critic" && r.attempt === run.attempts.length);
   const quiet = builder?.quietUntil && Date.parse(builder.quietUntil) > Date.now();
   const node = (id, name, who, now, foot = "") =>
     `<li class="${turn === id ? "turn" : ""}"><b>${name}</b><small>${esc(who)}</small><p>${now}</p><footer>${foot}</footer></li>`;
@@ -365,7 +369,7 @@ function renderTalk() {
   ].sort((a, b) => b.at.localeCompare(a.at));
   const builder = run.members?.find((m) => m.role === "builder" && !m.leftAt);
   const delivery = (m) =>
-    m.status === "done" ? "" : m.status === "seen" ? `Read ${ago(m.seenAt)}, no answer yet` : run.status === "paused" ? "Arrives when you resume" : run.delivery.route === "none" ? "Read at the builder's next check-in" : "On its way";
+    m.status === "done" ? "" : m.status === "seen" ? `Read ${ago(m.seenAt)}, no answer yet` : run.status === "paused" ? "Arrives when you resume" : run.delivery.route === "none" || run.delivery.error ? "Read at the builder's next check-in" : "On its way";
   patch(
     $("#talk"),
     `<div class="heading"><h2>Main thread</h2>${threadLink(builder?.link, "Open in T3")}</div>
@@ -425,12 +429,19 @@ function dialog(title, body, submit, label = "Save") {
   el.className = "";
   el.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2>${body}<p class="error" role="alert" hidden></p><div class="row end"><button type="button" data-do="close">Cancel</button><button class="primary">${esc(label)}</button></div></form>`;
   const form = $("form", el);
+  // Closing by accident keeps what was typed.
+  const fields = [...form.querySelectorAll('textarea, input[name="title"]')];
+  for (const f of fields) {
+    f.dataset.draft = `dialog-${title === "New goal" ? "" : state.id}-${title}-${f.name}`;
+    f.value = drafts.get(f.dataset.draft) || f.value;
+  }
   form.onsubmit = async (event) => {
     event.preventDefault();
     const button = $(".primary", form);
     button.disabled = true;
     try {
       await submit(Object.fromEntries(new FormData(form)));
+      for (const f of fields) drafts.delete(f.dataset.draft);
       el.close();
     } catch (error) {
       const box = $(".error", form);
@@ -545,23 +556,31 @@ document.addEventListener("click", (event) => {
   const menu = $(".menu[open]");
   if (menu && (!menu.contains(event.target) || el)) menu.open = false;
   if (el) run(el, event);
-  else if (event.target.id === "dialog") event.target.close();
+  else if (event.target.id === "dialog" && !$("form", event.target)) event.target.close();
 });
 document.addEventListener("change", (event) => event.target.matches("select[data-do]") && run(event.target, event));
 document.addEventListener("input", (event) => event.target.dataset.draft && drafts.set(event.target.dataset.draft, event.target.value));
+let sending = false;
 document.addEventListener("submit", async (event) => {
   if (event.target.dataset.do !== "tell") return;
   event.preventDefault();
   const field = $("textarea", event.target);
   const text = field.value.trim();
-  if (!text) return;
+  if (!text || sending) return;
+  sending = true;
+  const key = field.dataset.draft;
   try {
-    drafts.delete(field.dataset.draft);
     await act("tell", { text });
-    $('[data-key="tell"]').value = "";
+    // Keep anything typed while it was on its way.
+    if ((drafts.get(key) ?? "").trim() === text) {
+      drafts.delete(key);
+      const now = $(`[data-draft="${CSS.escape(key)}"]`);
+      if (now) now.value = "";
+    }
   } catch (error) {
-    drafts.set(field.dataset.draft, text);
     toast(error.message, true);
+  } finally {
+    sending = false;
   }
 });
 document.addEventListener("keydown", (event) => {

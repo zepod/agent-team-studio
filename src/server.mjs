@@ -243,12 +243,14 @@ export function createServer({
   /** Counted per address, so one noisy device does not lock the lead out. */
   const failures = new Map();
   function tokenMatches(req, given) {
-    const peer = req.headers["cf-connecting-ip"] || req.socket.remoteAddress;
-    const recent = (failures.get(peer) || []).filter((at) => Date.now() - at < 60_000);
-    if (recent.length >= 10) throw new StudioError("Too many attempts. Wait a minute.", 429);
+    // Anyone can write the forwarded address, so the real connection has its own, higher limit.
+    const socket = `socket ${req.socket.remoteAddress}`;
+    const limits = [[`from ${req.headers["cf-connecting-ip"] || socket}`, 10], [socket, 60]];
+    const recent = (key) => (failures.get(key) || []).filter((at) => Date.now() - at < 60_000);
+    if (limits.some(([key, max]) => recent(key).length >= max)) throw new StudioError("Too many attempts. Wait a minute.", 429);
     if (safeEqual(given, token())) return true;
-    if (failures.size > 1000) failures.clear();
-    failures.set(peer, [...recent, Date.now()]);
+    for (const key of failures.keys()) if (!recent(key).length) failures.delete(key);
+    for (const [key] of limits) failures.set(key, [...recent(key), Date.now()]);
     return false;
   }
 
@@ -399,6 +401,8 @@ export function createServer({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   loadEnv();
   const { server, studio, port, host } = createServer();
+  // One failed background step must not stop every team.
+  process.on("unhandledRejection", (error) => console.error("Studio hit an unexpected error:", error));
   server.on("error", (error) => {
     console.error(error.code === "EADDRINUSE" ? `Port ${port} is already in use. Studio may already be running.` : error);
     process.exit(1);
