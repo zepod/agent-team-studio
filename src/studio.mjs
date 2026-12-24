@@ -1,0 +1,1587 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import * as checks from "./checks.mjs";
+import { callT3, hasBridge } from "./bridge.mjs";
+import { readJson } from "./config.mjs";
+import { legacyRun } from "./legacy.mjs";
+import { builderPrompt, criticPrompt, explorePrompt, wake } from "./prompts.mjs";
+
+export const STAGES = ["core", "reliability", "polish"];
+const MINUTE = 60_000;
+const LEASE = 3 * MINUTE;
+const QUIET = 30 * MINUTE;
+const CRITIC_QUIET = 40 * MINUTE;
+const WAKE_DELAY = 15_000;
+const MAX_SCOUTS = 3;
+const NO_PROGRESS = 2;
+
+export class StudioError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+const fail = (message, status) => {
+  throw new StudioError(message, status);
+};
+const now = () => new Date().toISOString();
+const age = (at) => (at ? Date.now() - Date.parse(at) : Infinity);
+const uid = (prefix) => `${prefix}-${crypto.randomBytes(5).toString("hex")}`;
+const short = (commit) => (commit ? commit.slice(0, 7) : "no commit");
+const list = (value) => (Array.isArray(value) ? value : value == null ? [] : [value]);
+
+function text(value, name, { min = 1, max = 600 } = {}) {
+  const out = typeof value === "string" ? value.trim() : "";
+  if (out.length < min) fail(min > 1 ? `${name} needs at least ${min} characters` : `${name} is required`);
+  if (out.length > max) fail(`${name} is ${out.length} characters. Keep it under ${max}.`);
+  return out;
+}
+const maybe = (value, name, max) => (value == null || value === "" ? "" : text(value, name, { max }));
+const oneOf = (value, options, name) =>
+  options.includes(value) ? value : fail(`${name} must be one of: ${options.join(", ")}`);
+
+export function modelFamily(model = "") {
+  const name = model.toLowerCase();
+  const known = [
+    [/claude|opus|sonnet|haiku|fable/, "Claude"],
+    [/gemini|neon|gemma/, "Gemini"],
+    [/gpt|codex|astra|\bo[1-9]/, "GPT"],
+    [/grok/, "Grok"],
+    [/llama/, "Llama"],
+    [/qwen/, "Qwen"],
+    [/mistral|codestral/, "Mistral"],
+    [/deepseek/, "DeepSeek"],
+  ];
+  return known.find(([re]) => re.test(name))?.[1] || name.split(/[\s/:-]/)[0] || "unknown";
+}
+
+const threadIdOf = (value) => {
+  const id = maybe(value, "threadId", 300);
+  return id.startsWith("t3-thread://") ? decodeURIComponent(id.split("/").slice(4).join("/")) : id;
+};
+
+export class Studio extends EventEmitter {
+  constructor({ config, recipes = {}, runsDir, env = process.env, call = callT3, timers = true }) {
+    super();
+    Object.assign(this, { config, recipes, runsDir, env, call });
+    this.runs = new Map();
+    this.queues = new Map();
+    this.waiters = new Set();
+    this.sleep = { armed: false, note: "" };
+    this.problems = [];
+    fs.mkdirSync(runsDir, { recursive: true });
+    this.load();
+    this.recover();
+    if (timers) {
+      this.timer = setInterval(() => this.tick().catch((e) => console.error(e)), 5000);
+      this.timer.unref();
+    }
+  }
+
+  close() {
+    clearInterval(this.timer);
+    for (const done of [...this.waiters]) done();
+  }
+
+  // Storage. This process is the only writer.
+
+  load() {
+    for (const entry of fs.readdirSync(this.runsDir, { withFileTypes: true })) {
+      try {
+        if (entry.isDirectory()) {
+          const file = path.join(this.runsDir, entry.name, "run.json");
+          if (entry.name !== "archive" && fs.existsSync(file)) {
+            const run = readJson(file);
+            if (run.schema === 2) this.runs.set(run.id, run);
+          }
+        } else if (entry.name.endsWith(".json") && !entry.name.startsWith(".")) {
+          const run = legacyRun(readJson(path.join(this.runsDir, entry.name)), entry.name);
+          if (run) this.runs.set(run.id, run);
+        }
+      } catch (error) {
+        this.problems.push(`${entry.name} could not be read: ${error.message}`);
+      }
+    }
+  }
+
+  dir(run) {
+    return path.join(this.runsDir, run.id);
+  }
+
+  save(run) {
+    run.updatedAt = now();
+    run.version = (run.version || 0) + 1;
+    fs.mkdirSync(this.dir(run), { recursive: true });
+    const file = path.join(this.dir(run), "run.json");
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(run, null, 1));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(temp, file);
+        break;
+      } catch (error) {
+        // Antivirus and indexers briefly lock files on Windows.
+        if (attempt >= 5) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+      }
+    }
+    this.emit("run", { id: run.id, version: run.version });
+    for (const done of [...this.waiters]) done(run.id);
+  }
+
+  /** Serialises changes that wait on Git or the disk, per run. */
+  exclusive(id, work) {
+    const next = (this.queues.get(id) || Promise.resolve()).then(work, work);
+    this.queues.set(id, next.catch(() => {}));
+    return next;
+  }
+
+  /** A restart loses running checks, so start them again. */
+  recover() {
+    for (const run of this.runs.values()) {
+      if (run.legacy) continue;
+      const sub = this.current(run);
+      if (sub?.status === "checking") setImmediate(() => this.check(run, sub));
+    }
+  }
+
+  get(id) {
+    const run = this.runs.get(id);
+    return run || fail(`No run called ${id}. Call studio_status without a runId to list them.`, 404);
+  }
+
+  live(id) {
+    const run = this.get(id);
+    if (run.legacy) fail("This run was made by an older Studio and is a read-only record.", 409);
+    if (run.settled) fail("This run is put away. The lead can reopen it in Studio.", 409);
+    return run;
+  }
+
+  event(run, type, message, by = "studio", extra = {}) {
+    run.events.push({ id: uid("e"), at: now(), type, text: message, by, ...extra });
+    if (run.events.length > 400) run.events.splice(0, run.events.length - 400);
+  }
+
+  needHuman(actor) {
+    if (actor !== "human")
+      fail("Only the lead can do this, in Studio. If they told you in chat, pass their words to studio_relay.", 403);
+  }
+
+  // Small lookups
+
+  current(run) {
+    return run.submissions.at(-1) || null;
+  }
+  outcome(run, id) {
+    return run.outcomes.find((o) => o.id === id) || fail(`No outcome called ${id}. Known: ${run.outcomes.map((o) => o.id).join(", ") || "none"}`);
+  }
+  builder(run) {
+    return run.members.find((m) => m.role === "builder" && !m.leftAt);
+  }
+  openDecisions(run) {
+    return run.decisions.filter((d) => d.status === "open");
+  }
+  blocking(run) {
+    return this.openDecisions(run).find((d) => d.blocking);
+  }
+  attempt(run) {
+    return run.attempts.at(-1);
+  }
+
+  /** A stage opens when every earlier outcome has been proven. A missing core outcome keeps it shut. */
+  stageOpen(run, stage) {
+    const index = STAGES.indexOf(stage);
+    if (index === 0) return true;
+    const earlier = run.outcomes.filter((o) => STAGES.indexOf(o.stage) < index);
+    return (
+      earlier.some((o) => o.stage === "core") &&
+      earlier.every((o) => o.status === "proven" || o.status === "recheck")
+    );
+  }
+
+  // Starting and agreeing
+
+  start(input, actor) {
+    const recipeId = input.recipe || "general";
+    const recipe = this.recipes[recipeId] || fail(`Unknown recipe. Use one of: ${Object.keys(this.recipes).join(", ")}`);
+    const title = text(input.title, "title", { max: 100 });
+    const goal = text(input.goal, "goal", { min: 15, max: 4000 });
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "run";
+    const run = {
+      schema: 2,
+      id: `${slug}-${crypto.randomBytes(3).toString("hex")}`,
+      title,
+      goal,
+      recipe: recipeId,
+      team: input.team === "solo" ? "solo" : "reviewed",
+      repoPath: path.resolve(maybe(input.repoPath, "repoPath", 400) || this.config.repoPath),
+      checkCommand: this.config.checkCommand || "",
+      invariants: [...new Set([...(recipe.invariants || []), ...this.config.invariants])],
+      status: "agreeing",
+      settled: false,
+      createdAt: now(),
+      createdBy: actor,
+      agreedAt: null,
+      members: [],
+      outcomes: [],
+      tasks: [],
+      submissions: [],
+      reviews: [],
+      decisions: [],
+      messages: [],
+      risks: [],
+      reports: [],
+      attempts: [{ n: 1, startedAt: now(), proven: [], dry: 0 }],
+      outbox: [],
+      events: [],
+      limits: { rounds: 8 },
+    };
+    if (!fs.existsSync(run.repoPath)) fail(`Project folder not found: ${run.repoPath}`);
+    this.runs.set(run.id, run);
+    this.event(run, "started", "Goal set", actor === "human" ? "lead" : "builder");
+    if (actor === "human") {
+      this.push(run, "launch_builder", "t3_thread_launch", {
+        title: `Build · ${title}`.slice(0, 120),
+        message: builderPrompt(run),
+        ...this.place(run, this.config.builder),
+      });
+    } else this.join(run, "builder", input);
+    if (input.outcomes) {
+      try {
+        this.proposeOutcomes(run, input, actor);
+      } catch (error) {
+        this.runs.delete(run.id);
+        throw error;
+      }
+    }
+    this.save(run);
+    this.dispatch();
+    return { runId: run.id, status: run.status, next: this.next(run).next };
+  }
+
+  place(run, model) {
+    return {
+      ...(this.config.projectId && { projectId: this.config.projectId }),
+      ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+      ...(model && { modelSelection: model }),
+    };
+  }
+
+  join(run, role, { threadId, link, model } = {}) {
+    const id = threadIdOf(threadId);
+    let member = role === "builder" ? this.builder(run) : run.members.find((m) => m.role === role && m.threadId === id && id);
+    if (role === "builder" && member?.threadId && id && member.threadId !== id) {
+      if (run.members.some((m) => m.role === "critic" && m.threadId === id))
+        fail("This thread already judged this run, so it cannot build it.");
+      if (age(member.lastSeenAt) < QUIET)
+        fail(`Another builder thread is active on this run (${member.threadId}). Only one agent may build.`, 409);
+      member.leftAt = now();
+      this.event(run, "builder_changed", "A new builder thread took over", "builder");
+      member = null;
+    }
+    if (!member) {
+      member = { id: uid("m"), role, threadId: "", link: "", model: "", joinedAt: now(), doing: "" };
+      run.members.push(member);
+    }
+    if (id) member.threadId = id;
+    if (link) member.link = maybe(link, "link", 600);
+    if (!member.link && id && this.config.environmentId)
+      member.link = `t3-thread://v2/${this.config.environmentId}/${encodeURIComponent(id)}`;
+    if (model) member.model = maybe(model, "model", 100);
+    member.lastSeenAt = now();
+    delete member.nudgedAt;
+    return member;
+  }
+
+  parseOutcomes(input) {
+    const items = list(input);
+    if (!items.length || items.length > 6) fail("Give one to six outcomes. Fewer, sharper outcomes work better.");
+    const used = new Set();
+    const outcomes = items.map((o, i) => {
+      const id = (o.id || `o${i + 1}`).toString();
+      if (!/^[a-z0-9-]{1,40}$/i.test(id) || used.has(id)) fail(`Outcome ID ${id} is not usable or repeats`);
+      used.add(id);
+      return {
+        id,
+        title: text(o.title, `Outcome ${id} title`, { min: 8, max: 160 }),
+        check: text(o.check, `Outcome ${id} check`, { min: 15, max: 500 }),
+        falsifier: text(o.falsifier, `Outcome ${id} falsifier`, { min: 15, max: 400 }),
+        stage: oneOf(o.stage || "core", STAGES, `Outcome ${id} stage`),
+        scope: list(o.scope).map((s) => text(s, "scope", { max: 200 })).slice(0, 12),
+      };
+    });
+    if (!outcomes.some((o) => o.stage === "core")) fail("At least one outcome must be core: the thing that makes the goal true.");
+    return outcomes;
+  }
+
+  proposeOutcomes(run, input, actor) {
+    const outcomes = this.parseOutcomes(input.outcomes);
+    const checkCommand =
+      input.checkCommand === undefined ? run.checkCommand : maybe(input.checkCommand, "checkCommand", 500);
+    const proposal = { outcomes, checkCommand, repoPath: run.repoPath };
+    for (const d of this.openDecisions(run))
+      if (d.kind === "brief" || d.kind === "brief_change") d.status = "replaced";
+    if (run.agreedAt && actor !== "human") {
+      const reason = text(input.reason, "reason (why the agreed outcomes should change)", { min: 15, max: 500 });
+      return this.decide(run, {
+        kind: "brief_change",
+        title: "The builder wants to change what counts as done",
+        detail: reason,
+        proposal,
+        blocking: false,
+        options: [
+          { id: "keep", label: "Keep the agreed outcomes", effect: "Nothing changes. The builder is told to continue." },
+          { id: "apply", label: "Use the new outcomes", effect: "Outcomes whose wording changed must be proven again." },
+        ],
+        recommended: "keep",
+      });
+    }
+    if (actor === "human") {
+      this.applyBrief(run, proposal);
+      return null;
+    }
+    run.outcomes = outcomes.map((o) => ({ ...o, status: "unproven" }));
+    run.checkCommand = checkCommand;
+    return this.decide(run, {
+      kind: "brief",
+      title: "Agree what counts as done",
+      detail: "Work is judged only against these outcomes. Once you agree, the builder cannot change them without asking you.",
+      proposal,
+      options: [
+        { id: "agree", label: "Agree and start", effect: "Locks the outcomes and check command. The builder starts." },
+        { id: "change", label: "Ask for changes", effect: "Sends your note to the builder, who proposes again.", needsText: true },
+      ],
+      recommended: "agree",
+    });
+  }
+
+  applyBrief(run, { outcomes, checkCommand }) {
+    const before = new Map(run.outcomes.map((o) => [o.id, o]));
+    const same = (a, b) =>
+      ["title", "check", "falsifier", "stage"].every((k) => a[k] === b[k]) &&
+      JSON.stringify(a.scope) === JSON.stringify(b.scope);
+    const commandChanged = checkCommand !== run.checkCommand;
+    run.outcomes = outcomes.map((o) => {
+      const old = before.get(o.id);
+      if (!old || !same(old, o)) return { ...o, status: "unproven" };
+      if (commandChanged && old.status === "proven")
+        return { ...old, status: "recheck", staleReason: "The check command changed" };
+      return old;
+    });
+    run.checkCommand = checkCommand;
+    const sub = this.current(run);
+    if (run.agreedAt && sub && ["checking", "review"].includes(sub.status)) this.withdraw(run, sub, "The agreed outcomes changed");
+    if (!run.agreedAt) {
+      run.agreedAt = now();
+      run.status = "running";
+    }
+    for (const d of this.openDecisions(run)) if (["brief", "brief_change", "ready"].includes(d.kind)) d.status = "replaced";
+    this.event(run, "agreed", "Outcomes agreed", "lead");
+  }
+
+  // Decisions: the only way the team waits for a person
+
+  decide(run, { kind, title, detail = "", options, recommended = "", blocking = true, ...rest }) {
+    const decision = {
+      id: uid("d"),
+      at: now(),
+      kind,
+      title,
+      detail,
+      options,
+      recommended,
+      blocking,
+      status: "open",
+      ...rest,
+    };
+    run.decisions.push(decision);
+    this.event(run, "decision", title, rest.by || "studio", { decisionId: decision.id });
+    return decision;
+  }
+
+  ask(id, input) {
+    const run = this.live(id);
+    if (this.openDecisions(run).filter((d) => d.kind === "question").length >= 3)
+      fail("Three questions are already waiting. Combine or drop one before asking more.");
+    const options = list(input.options).map((o, i) => ({
+      id: String(o.id || `option-${i + 1}`).slice(0, 40),
+      label: text(o.label, "option label", { max: 80 }),
+      effect: text(o.effect, "option effect (what happens if they choose it)", { min: 8, max: 240 }),
+    }));
+    if (options.length < 2 || options.length > 4) fail("Give two to four options, each with its effect.");
+    if (new Set(options.map((o) => o.id)).size !== options.length) fail("Option IDs must differ.");
+    const recommended = oneOf(input.recommended, options.map((o) => o.id), "recommended");
+    const decision = this.decide(run, {
+      kind: "question",
+      title: text(input.question, "question", { min: 8, max: 200 }),
+      detail: text(input.why, "why (what you found and the tradeoff)", { min: 15, max: 900 }),
+      options,
+      recommended,
+      blocking: input.blocking !== false,
+      by: "builder",
+    });
+    this.save(run);
+    return { decisionId: decision.id, next: this.next(run).next };
+  }
+
+  /** via: "studio" when the lead clicked, "chat" when an agent quoted them. */
+  async answer(id, input, actor) {
+    const run = this.live(id);
+    return this.exclusive(id, () => {
+      const decision =
+        run.decisions.find((d) => d.id === input.decisionId) || fail(`No decision called ${input.decisionId}`, 404);
+      if (decision.status !== "open") fail("That decision is no longer open.", 409);
+      const option =
+        decision.options.find((o) => o.id === input.choice) ||
+        fail(`choice must be one of: ${decision.options.map((o) => o.id).join(", ")}`);
+      const note = maybe(input.note, "note", 2000);
+      if (option.needsText && !note) fail(`"${option.label}" needs a note saying what to change.`);
+      if (actor !== "human") decision.quote = text(input.quote, "quote (the lead's exact words)", { min: 2, max: 1000 });
+      this.checkpoint(run, decision);
+      Object.assign(decision, {
+        status: "answered",
+        choice: option.id,
+        note,
+        answeredAt: now(),
+        via: actor === "human" ? "studio" : "chat",
+      });
+      this.event(run, "answered", `${decision.title}: ${option.label}`, actor === "human" ? "lead" : "relayed", {
+        decisionId: decision.id,
+      });
+      this.applyAnswer(run, decision, option, note);
+      this.save(run);
+      this.dispatch();
+      return { status: run.status, applied: option.effect, ...(actor === "human" ? {} : { next: this.next(run).next }) };
+    });
+  }
+
+  /** Enough state to undo an answer the lead says they never gave. */
+  checkpoint(run, decision) {
+    if (decision.kind === "question") return;
+    decision.before = structuredClone({
+      status: run.status,
+      agreedAt: run.agreedAt,
+      outcomes: run.outcomes,
+      attempts: run.attempts,
+      limits: run.limits,
+      checkCommand: run.checkCommand,
+    });
+  }
+
+  applyAnswer(run, decision, option, note) {
+    const said = note ? ` Note: "${note}"` : "";
+    const key = `${decision.kind}:${option.id}`;
+    const tell = (body) => this.message(run, body, "answer");
+    switch (key) {
+      case "brief:agree":
+        this.applyBrief(run, decision.proposal);
+        return tell(`Outcomes agreed. Start with the core.${said}`);
+      case "brief:change":
+        return tell(`Change the proposed outcomes: "${note}"`);
+      case "brief_change:apply":
+        this.applyBrief(run, decision.proposal);
+        return tell(`Your new outcomes are agreed.${said}`);
+      case "brief_change:keep":
+        return tell(`Keep the agreed outcomes as they are.${said}`);
+      case "approach:continue":
+        this.attempt(run).dry = 0;
+        return tell(`Continue with the current approach.${said}`);
+      case "approach:fresh":
+        this.startFresh(run, note || "The approach stopped making progress");
+        return;
+      case "approach:rethink":
+        return tell(`Propose different outcomes with studio_outcomes and explain why.${said}`);
+      case "limit:more":
+        run.limits.rounds += 4;
+        return tell(`Four more review rounds are allowed.${said}`);
+      case "limit:pause":
+        return this.doPause(run, "Review rounds used up", "lead");
+      case "ready:accept":
+        run.status = "done";
+        run.doneAt = now();
+        run.acceptedCommit = this.current(run)?.commit || null;
+        this.event(run, "accepted", "You accepted the result", "lead");
+        return tell(`Accepted. Finish any agreed delivery steps, such as merging, then stop.${said}`);
+      case "ready:back":
+        this.attempt(run).sentBack = (this.attempt(run).sentBack || 0) + 1;
+        for (const o of run.outcomes) o.status = o.status === "proven" ? "recheck" : o.status;
+        for (const o of run.outcomes) if (o.status === "recheck") o.staleReason = "You sent the result back";
+        return tell(`Not accepted yet: "${note}"`);
+      case "critic:relaunch":
+        return this.launchCritic(run, this.current(run));
+      case "critic:self":
+        return this.askLeadToJudge(run, this.current(run));
+      case "judge:met":
+      case "judge:not_met": {
+        const sub = run.submissions.find((s) => s.id === decision.submissionId);
+        return this.settleReview(run, sub, {
+          by: "lead",
+          model: "",
+          approach: "sound",
+          biggestProblem: note,
+          findings: sub.claims.map((c) => ({
+            outcomeId: c.outcomeId,
+            met: option.id === "met" ? "yes" : "no",
+            observation: note || "Judged by the lead",
+            artifactIds: c.artifactIds,
+          })),
+        });
+      }
+      default:
+        return tell(`Answer to "${decision.title}": ${option.label}.${said}`);
+    }
+  }
+
+  /** The lead says a relayed answer was not theirs. */
+  dispute(id, { decisionId }, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    const decision = run.decisions.find((d) => d.id === decisionId);
+    if (!decision || decision.via !== "chat" || decision.status !== "answered") fail("Nothing to undo there.", 409);
+    if (decision.before) Object.assign(run, structuredClone(decision.before));
+    Object.assign(decision, { status: "open", disputed: true });
+    for (const key of ["choice", "note", "answeredAt", "via", "before"]) delete decision[key];
+    this.event(run, "disputed", `You took back a relayed answer: ${decision.title}`, "lead");
+    this.message(run, `I did not give the answer you passed on for "${decision.title}". Stop acting on it and wait for me.`, "answer");
+    this.save(run);
+    this.dispatch();
+    return { status: run.status };
+  }
+
+  startFresh(run, reason) {
+    const attempt = this.attempt(run);
+    attempt.endedAt = now();
+    attempt.reason = reason;
+    run.attempts.push({ n: attempt.n + 1, startedAt: now(), proven: [], dry: 0 });
+    for (const o of run.outcomes) {
+      o.status = "unproven";
+      delete o.proof;
+      delete o.staleReason;
+      o.finding = "";
+    }
+    const sub = this.current(run);
+    if (sub && ["checking", "review"].includes(sub.status)) this.withdraw(run, sub, "A new approach started");
+    for (const t of run.tasks) if (["next", "active"].includes(t.status)) t.status = "parked";
+    for (const d of this.openDecisions(run)) if (["approach", "limit", "ready", "critic", "judge"].includes(d.kind)) d.status = "replaced";
+    if (run.status === "done") run.status = "running";
+    this.event(run, "fresh_start", `Started approach ${attempt.n + 1}: ${reason}`, "lead");
+    this.message(
+      run,
+      `Start a different approach. Reason: "${reason}". Old proof no longer counts and old tasks are parked. Earlier commits stay in Git. Say what you will do differently before building.`,
+      "answer",
+    );
+  }
+
+  // Members checking in
+
+  /** One call that says hello, returns only what this moment needs, and names one next action. */
+  async checkIn(id, input = {}) {
+    const run = this.get(id);
+    if (run.legacy || run.settled) return { runId: id, state: "closed", next: "This run is closed. Stop work on it." };
+    const known = this.builder(run);
+    const from = threadIdOf(input.threadId);
+    if (from && run.members.some((m) => m.role === "critic" && m.threadId === from))
+      return { runId: id, state: "critic", next: "You judged this run. The builder uses studio_next. Finish with studio_verdict, then stop." };
+    const isNew = from && known?.threadId !== from;
+    const member = this.join(run, "builder", input);
+    if (input.doing) member.doing = maybe(input.doing, "doing", 200);
+    if (input.expectMinutes) {
+      const minutes = Math.min(Math.max(Number(input.expectMinutes) || 0, 0), 240);
+      member.quietUntil = new Date(Date.now() + minutes * MINUTE).toISOString();
+    } else delete member.quietUntil;
+    for (const item of run.outbox)
+      if (item.kind === "wake" && item.state === "pending" && item.threadId === member.threadId) item.state = "cancelled";
+    if (isNew) this.event(run, "joined", `Builder joined${member.model ? `: ${member.model}` : ""}`, "builder");
+    let view = this.next(run);
+    if (input.waitSeconds && view.wait && !view.messages) {
+      this.save(run);
+      await this.waitFor(run, Math.min(Number(input.waitSeconds) || 0, 50) * 1000);
+      member.lastSeenAt = now();
+      for (const item of run.outbox)
+        if (item.kind === "wake" && item.state === "pending" && item.threadId === member.threadId) item.state = "cancelled";
+      view = this.next(run);
+    }
+    for (const m of run.messages) if (m.status === "sent") Object.assign(m, { status: "seen", seenAt: now() });
+    this.save(run);
+    return view;
+  }
+
+  waitFor(run, ms) {
+    const before = this.next(run).next;
+    return new Promise((resolve) => {
+      const done = (id) => {
+        if (id && id !== run.id) return;
+        if (id && this.next(run).next === before && !run.messages.some((m) => m.status === "sent")) return;
+        clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(() => done(), ms);
+      this.waiters.add(done);
+    });
+  }
+
+  next(run) {
+    const messages = run.messages
+      .filter((m) => m.status !== "done" && (m.status === "sent" || m.kind === "note"))
+      .map((m) => ({ id: m.id, text: m.text, ...(m.kind === "note" && { reply: `studio_report with replyTo "${m.id}"` }) }));
+    const out = (state, next, extra = {}) => ({
+      runId: run.id,
+      state,
+      ...(messages.length && { messages }),
+      next,
+      ...extra,
+    });
+    const board = {
+      outcomes: run.outcomes.map((o) => ({
+        id: o.id,
+        stage: o.stage,
+        title: o.title,
+        status: this.stageOpen(run, o.stage) ? o.status : "locked",
+        ...(o.finding && o.status !== "proven" && { finding: o.finding }),
+        ...(o.status === "recheck" && { why: o.staleReason }),
+      })),
+      tasks: run.tasks
+        .filter((t) => t.status === "active" || t.status === "next")
+        .map((t) => ({ id: t.id, status: t.status, kind: t.kind, title: t.title })),
+      roundsLeft: Math.max(0, run.limits.rounds - run.reviews.length),
+    };
+    if (run.status === "paused") return out("paused", `Paused by the lead (${run.pausedReason}). Stop now. Studio wakes this thread when work resumes.`);
+    if (run.status === "done") return out("done", "The lead accepted the result. Finish agreed delivery steps, then stop.");
+    if (run.status === "agreeing") {
+      if (this.openDecisions(run).some((d) => d.kind === "brief"))
+        return out("waiting_for_lead", "Your proposed outcomes are waiting for the lead. Summarise them in chat in two or three lines, then end your turn. If the lead agrees in chat, pass their exact words to studio_relay.", { wait: true, decisionId: this.blocking(run)?.id });
+      return out("propose", "Read enough of the project to understand the goal, then call studio_outcomes with one to six outcomes. Each needs a check and a falsifier, meaning what would show it only looks done.", {
+        goal: run.goal,
+        invariants: run.invariants,
+        checkCommand: run.checkCommand || "none set: propose one",
+        examples: this.recipes[run.recipe]?.examples || [],
+      });
+    }
+    const blocked = this.blocking(run);
+    if (blocked && blocked.kind !== "ready")
+      return out("waiting_for_lead", `Waiting for the lead: "${blocked.title}". Tell them in chat in one or two lines, then end your turn. Do not work around it.`, { wait: true, decisionId: blocked.id, options: blocked.options.map((o) => o.id) });
+    const sub = this.current(run);
+    if (sub?.status === "checking")
+      return out("checking", `Studio is running the agreed check on ${short(sub.commit)}. Call studio_next with waitSeconds 50, or end your turn and Studio will wake you.`, { wait: true });
+    if (sub?.status === "review") {
+      const relay = run.outbox.find((i) => i.kind === "launch_critic" && ["pending", "failed"].includes(i.state) && this.offerToBuilder(i));
+      if (relay)
+        return out("start_critic", "Studio cannot start the critic itself. Call this tool with exactly these arguments, then studio_outbox to confirm it.", {
+          itemId: relay.id,
+          tool: relay.tool,
+          args: relay.args,
+        });
+      return out("in_review", "The critic is judging your submission. Do not explain it to them or change that commit. End your turn, and Studio will wake you with the verdict.", { wait: true });
+    }
+    if (blocked)
+      return out("waiting_for_lead", "Every outcome is proven. Tell the lead it is ready to look at, then end your turn.", { wait: true, decisionId: blocked.id });
+    if (sub?.status === "check_failed")
+      return out("fix_check", `The agreed check failed on ${short(sub.commit)}. Fix the cause, commit and submit again.`, { checkOutput: sub.check.tail, ...board });
+    if (sub?.status === "check_blocked")
+      return out("fix_check", `Studio could not run the agreed check on ${short(sub.commit)}. Fix that, or ask the lead if the command itself is wrong.`, { checkOutput: sub.check.tail, ...board });
+    const active = run.tasks.find((t) => t.kind === "build" && t.status === "active");
+    if (active)
+      return out("build", `Continue "${active.title}". Done when: ${active.doneWhen || "its outcomes hold"}. Commit, then submit evidence with studio_submit.`, board);
+    const open = run.outcomes.filter((o) => o.status !== "proven" && this.stageOpen(run, o.stage));
+    const target = open.find((o) => o.finding) || open[0];
+    return out(
+      "choose",
+      target
+        ? `Work on "${target.title}"${target.finding ? `. The critic said: ${target.finding}` : ""}. Start one build task with studio_task, or submit if you already have evidence.`
+        : "Pick the next task.",
+      board,
+    );
+  }
+
+  // Tasks
+
+  task(id, input) {
+    const run = this.live(id);
+    let item = input.id ? run.tasks.find((t) => t.id === input.id) : null;
+    if (input.id && !item) fail(`No task called ${input.id}`);
+    const change = {};
+    if (!item || input.title !== undefined) change.title = text(input.title, "title", { max: 140 });
+    if (input.kind !== undefined || !item) change.kind = oneOf(input.kind || "build", ["build", "scout"], "kind");
+    if (input.doneWhen !== undefined || !item) change.doneWhen = text(input.doneWhen, "doneWhen", { min: 5, max: 300 });
+    if (input.note !== undefined) change.note = maybe(input.note, "note", 500);
+    if (input.outcomeIds) change.outcomeIds = list(input.outcomeIds).map((o) => this.outcome(run, o).id);
+    if (input.dependsOn) {
+      change.dependsOn = list(input.dependsOn);
+      for (const dep of change.dependsOn)
+        if (dep === item?.id || !run.tasks.some((t) => t.id === dep)) fail(`Unknown dependency ${dep}`);
+      if (item && this.reaches(run, change.dependsOn, item.id)) fail("That dependency would make a loop.");
+    }
+    const status = oneOf(input.status || item?.status || "next", ["next", "active", "done", "parked"], "status");
+    const merged = { outcomeIds: [], dependsOn: [], note: "", ...item, ...change };
+    if (status === "active" && item?.status !== "active") {
+      if (run.status === "paused") fail("The run is paused.", 409);
+      const busy = run.tasks.filter((t) => t.status === "active" && t.kind === merged.kind && t.id !== item?.id);
+      if (merged.kind === "build") {
+        if (run.status !== "running") fail("Building starts after the lead agrees the outcomes. Scout tasks are fine now.", 409);
+        if (busy.length) fail(`"${busy[0].title}" is already active. Finish or park it first: one build task at a time.`, 409);
+        if (!merged.outcomeIds.length) fail("A build task needs outcomeIds: which agreed outcomes does it move?");
+        const locked = merged.outcomeIds.map((o) => this.outcome(run, o)).find((o) => !this.stageOpen(run, o.stage));
+        if (locked) fail(`"${locked.title}" is a ${locked.stage} outcome. Earlier outcomes must be proven first.`, 409);
+      } else if (busy.length >= MAX_SCOUTS) fail(`At most ${MAX_SCOUTS} scouts at once.`, 409);
+      const waiting = merged.dependsOn.map((d) => run.tasks.find((t) => t.id === d)).find((t) => t && t.status !== "done");
+      if (waiting) fail(`Waiting on "${waiting.title}".`, 409);
+    }
+    if (!item) {
+      if (run.tasks.filter((t) => t.status === "next").length >= 12) fail("Twelve tasks are already queued. Do or park some first.");
+      item = { id: `t${run.tasks.length + 1}`, createdAt: now() };
+      run.tasks.push(item);
+    }
+    const changed = item.status !== status;
+    Object.assign(item, merged, { status, updatedAt: now() });
+    if (changed && status === "active") item.startedAt = now();
+    if (item.kind === "scout" && (input.threadId || input.model)) {
+      const scout = this.join(run, "scout", input);
+      scout.doing = item.title;
+      item.memberId = scout.id;
+    }
+    if (item.kind === "scout" && ["done", "parked"].includes(status)) {
+      const scout = run.members.find((m) => m.id === item.memberId);
+      if (scout) scout.leftAt = now();
+    }
+    if (changed && status !== "next") this.event(run, `task_${status}`, item.title, "builder");
+    this.touch(run);
+    this.save(run);
+    return { id: item.id, status: item.status, ...this.unread(run) };
+  }
+
+  reaches(run, from, target) {
+    const seen = new Set();
+    const queue = [...from];
+    while (queue.length) {
+      const id = queue.pop();
+      if (id === target) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      queue.push(...(run.tasks.find((t) => t.id === id)?.dependsOn || []));
+    }
+    return false;
+  }
+
+  touch(run) {
+    const member = this.builder(run);
+    if (member) {
+      member.lastSeenAt = now();
+      delete member.nudgedAt;
+    }
+  }
+
+  unread(run) {
+    const count = run.messages.filter((m) => m.status === "sent").length;
+    return count ? { unread: `${count} new from the lead. Call studio_next now.` } : {};
+  }
+
+  // Evidence
+
+  async submit(id, input) {
+    const run = this.live(id);
+    return this.exclusive(id, async () => {
+      if (run.status !== "running") fail(`Cannot submit while the run is ${run.status}.`, 409);
+      const blocked = this.blocking(run);
+      if (blocked && blocked.kind !== "ready") fail(`Waiting for the lead: ${blocked.title}`, 409);
+      const last = this.current(run);
+      if (last && ["checking", "review"].includes(last.status)) fail("The previous submission is still being judged.", 409);
+      const claims = list(input.claims);
+      if (!claims.length) fail("claims is required: which outcomes does this prove, with which files?");
+      if (new Set(claims.map((c) => c.outcomeId)).size !== claims.length) fail("Claim each outcome once.");
+      const knownGaps = text(input.knownGaps, 'knownGaps (write "none known" only if you looked)', { min: 4, max: 1200 });
+      const summary = text(input.summary, "summary", { min: 10, max: 1200 });
+      const repo = (await checks.isRepo(run.repoPath)) ? run.repoPath : null;
+      const commit = repo ? await checks.resolveCommit(repo, input.commit) : null;
+      let worktree = null;
+      if (input.worktree) {
+        worktree = path.resolve(input.worktree);
+        const known = repo ? await checks.git(repo, ["worktree", "list", "--porcelain"]) : "";
+        const listed = known.split("\n").filter((l) => l.startsWith("worktree ")).map((l) => path.resolve(l.slice(9)).toLowerCase());
+        if (!listed.includes(worktree.toLowerCase())) fail("worktree must be a Git worktree of this project.");
+      }
+      const artifacts = new Map();
+      const parsed = [];
+      for (const claim of claims) {
+        const outcome = this.outcome(run, claim.outcomeId);
+        if (!this.stageOpen(run, outcome.stage))
+          fail(`"${outcome.title}" is locked until every earlier outcome is proven.`, 409);
+        const files = list(claim.artifacts);
+        if (!files.length || files.length > 12) fail(`"${outcome.title}" needs one to twelve evidence files.`);
+        const artifactIds = [];
+        for (const file of files) {
+          const given = typeof file === "string" ? { path: file } : file || {};
+          const kept = await checks
+            .snapshot(run.repoPath, text(given.path, "artifact path", { max: 500 }), path.join(this.dir(run), "evidence"))
+            .catch((error) => fail(error.message));
+          kept.caption = maybe(given.caption, "caption", 160);
+          if (!artifacts.has(kept.id)) artifacts.set(kept.id, kept);
+          artifactIds.push(kept.id);
+        }
+        parsed.push({ outcomeId: outcome.id, artifactIds });
+      }
+      const key = JSON.stringify([commit, parsed, run.checkCommand, run.attempts.length]);
+      const repeat = run.submissions.find((s) => s.key === key && ["judged", "check_failed"].includes(s.status));
+      if (repeat) fail("This is the same commit and evidence that was already judged. Change something first.", 409);
+      const base =
+        run.submissions.findLast((s) => s.commit && s.attempt === run.attempts.length)?.commit || null;
+      const sub = {
+        id: `s${run.submissions.length + 1}`,
+        at: now(),
+        attempt: run.attempts.length,
+        key,
+        commit,
+        worktree,
+        base: input.base && repo ? await checks.resolveCommit(repo, input.base) : base,
+        claims: parsed,
+        artifacts: [...artifacts.values()],
+        summary,
+        knownGaps,
+        reused: [...artifacts.keys()].filter((a) =>
+          run.reviews.some((r) => r.findings.some((f) => f.met !== "yes" && f.artifactIds.includes(a))),
+        ),
+        status: "checking",
+        token: crypto.randomBytes(18).toString("base64url"),
+      };
+      await this.markStale(run, sub);
+      for (const d of this.openDecisions(run)) if (d.kind === "ready") d.status = "replaced";
+      run.submissions.push(sub);
+      this.touch(run);
+      this.event(run, "submitted", `Submitted ${short(commit)} as evidence for ${parsed.length} outcome${parsed.length > 1 ? "s" : ""}`, "builder", { submissionId: sub.id });
+      this.save(run);
+      setImmediate(() => this.check(run, sub));
+      return { submissionId: sub.id, commit: short(commit), next: this.next(run).next };
+    });
+  }
+
+  /** Proof belongs to a commit. Newer code keeps it only if nothing in the outcome's scope changed. */
+  async markStale(run, sub) {
+    for (const o of run.outcomes) {
+      if (o.status !== "proven" || o.proof.commit === sub.commit && sub.commit) continue;
+      if (sub.claims.some((c) => c.outcomeId === o.id)) {
+        o.status = "recheck";
+        o.staleReason = `Being checked again on ${short(sub.commit)}`;
+        continue;
+      }
+      const files = sub.commit && o.proof.commit ? await checks.changedFiles(run.repoPath, o.proof.commit, sub.commit) : null;
+      const hit = files === null ? "the project" : o.scope.length ? files.find((f) => checks.inScope(f, o.scope)) : files[0];
+      if (!hit) continue;
+      o.status = "recheck";
+      o.staleReason = `${hit} changed after ${short(o.proof.commit)}`;
+    }
+  }
+
+  withdraw(run, sub, reason) {
+    sub.status = "withdrawn";
+    sub.reason = reason;
+    for (const item of run.outbox)
+      if (item.submissionId === sub.id && ["pending", "claimed"].includes(item.state)) item.state = "cancelled";
+  }
+
+  async check(run, sub) {
+    const result = await checks.verify({
+      repo: run.repoPath,
+      commit: sub.commit,
+      command: run.checkCommand,
+      mode: sub.commit ? this.config.checkMode : "inPlace",
+      worktree: sub.worktree,
+      minutes: this.config.checkMinutes,
+    });
+    return this.exclusive(run.id, () => {
+      if (sub.status !== "checking") return;
+      sub.check = result;
+      if (result.status === "failed" || result.status === "blocked") {
+        sub.status = result.status === "failed" ? "check_failed" : "check_blocked";
+        this.event(run, "check_failed", result.status === "failed" ? `The agreed check failed on ${short(sub.commit)}` : "Studio could not run the agreed check", "studio", { submissionId: sub.id });
+        this.wakeBuilder(run, result.status === "failed" ? "the agreed check failed." : "the agreed check could not run.");
+      } else {
+        sub.status = "review";
+        sub.reviewStartedAt = now();
+        if (result.status === "passed") this.event(run, "check_passed", `The agreed check passed on ${short(sub.commit)}`, "studio", { submissionId: sub.id });
+        if (run.team === "solo") this.askLeadToJudge(run, sub);
+        else if (run.status === "running") this.launchCritic(run, sub);
+      }
+      this.save(run);
+      this.dispatch();
+    });
+  }
+
+  launchCritic(run, sub) {
+    if (!sub || sub.status !== "review") return;
+    for (const item of run.outbox)
+      if (item.kind === "launch_critic" && ["pending", "claimed", "failed"].includes(item.state)) item.state = "cancelled";
+    // A new token shuts out a critic that was replaced.
+    sub.token = crypto.randomBytes(18).toString("base64url");
+    sub.reviewStartedAt = now();
+    delete sub.openedAt;
+    this.push(run, "launch_critic", "t3_thread_launch", {
+      title: `Critic · ${run.title} · ${sub.id}`.slice(0, 120),
+      message: criticPrompt(run, sub),
+      ...this.place(run, this.config.critic),
+    }, { submissionId: sub.id });
+  }
+
+  askLeadToJudge(run, sub) {
+    this.decide(run, {
+      kind: "judge",
+      title: "Look at the evidence and decide",
+      detail: sub.summary,
+      submissionId: sub.id,
+      options: [
+        { id: "met", label: "It holds up", effect: "Marks the submitted outcomes proven." },
+        { id: "not_met", label: "Not yet", effect: "Sends your note to the builder.", needsText: true },
+      ],
+    });
+  }
+
+  submissionByToken(run, token) {
+    const sub = run.submissions.find((s) => s.token === token && token);
+    if (!sub) fail("That token does not match a submission waiting for review. It may have been replaced.", 403);
+    if (sub.status !== "review") fail(`This submission is ${sub.status}. Stop here.`, 409);
+    return sub;
+  }
+
+  /** What the critic reads. The builder's own summary stays out so it cannot frame the judgement. */
+  async packet(id, { token }) {
+    const run = this.live(id);
+    const sub = this.submissionByToken(run, token);
+    sub.openedAt ||= now();
+    this.save(run);
+    const claimed = sub.claims.map((c) => {
+      const o = this.outcome(run, c.outcomeId);
+      return { outcomeId: o.id, title: o.title, check: o.check, falsifier: o.falsifier, artifactIds: c.artifactIds, ...(o.finding && { previousFinding: o.finding }) };
+    });
+    return {
+      goal: run.goal,
+      mustStayTrue: run.invariants,
+      judge: claimed,
+      commit: sub.commit,
+      repo: run.repoPath,
+      diff: sub.commit ? (sub.base ? `git diff ${sub.base} ${sub.commit}` : `git show ${sub.commit}`) : null,
+      diffSize: sub.commit && sub.base ? await checks.diffStat(run.repoPath, sub.base, sub.commit) : "",
+      check: sub.check.status === "none" ? "No automatic check was agreed. Weigh the evidence accordingly." : `${sub.check.command}: ${sub.check.status} in ${sub.check.seconds}s`,
+      artifacts: sub.artifacts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        caption: a.caption,
+        path: path.join(this.dir(run), "evidence", a.file),
+        ...(sub.reused.includes(a.id) && { warning: "This exact file already failed to convince a critic." }),
+      })),
+      knownGaps: sub.knownGaps,
+      note: "The builder's own summary is withheld until you answer.",
+    };
+  }
+
+  async verdict(id, input) {
+    const run = this.live(id);
+    return this.exclusive(id, () => {
+      const sub = this.submissionByToken(run, input.token);
+      if (run.status === "paused") fail("The run is paused. Stop here. A fresh critic starts when it resumes.", 409);
+      if (!sub.openedAt) fail("Open the packet first with studio_packet.");
+      const threadId = threadIdOf(text(input.threadId, "threadId", { max: 300 }));
+      const builder = this.builder(run);
+      if (run.members.some((m) => m.role !== "critic" && m.threadId === threadId))
+        fail("The critic must be a different thread from the builder and scouts.", 403);
+      if (run.reviews.some((r) => r.threadId === threadId))
+        fail("This thread already judged an earlier submission. Each one needs a fresh critic.", 403);
+      const model = text(input.model, "model", { max: 100 });
+      const known = new Set(sub.artifacts.map((a) => a.id));
+      const findings = list(input.findings).map((f) => {
+        const met = oneOf(f.met, ["yes", "no", "unclear"], "met");
+        const artifactIds = list(f.artifactIds);
+        if (artifactIds.some((a) => !known.has(a))) fail("artifactIds must come from the packet.");
+        if (met === "yes" && !artifactIds.length) fail(`A "yes" for ${f.outcomeId} must cite the evidence that shows it.`);
+        return {
+          outcomeId: f.outcomeId,
+          met,
+          observation: text(f.observation, "observation (what you saw)", { min: 20, max: 700 }),
+          triedToBreak: text(f.triedToBreak, "triedToBreak (how you tested the falsifier)", { min: 15, max: 500 }),
+          artifactIds,
+        };
+      });
+      const wanted = sub.claims.map((c) => c.outcomeId).sort().join();
+      if (findings.map((f) => f.outcomeId).sort().join() !== wanted) fail(`Give exactly one finding for each of: ${wanted}`);
+      const approach = oneOf(input.approach, ["sound", "doubtful"], "approach");
+      const biggestProblem = text(input.biggestProblem, "biggestProblem", { min: 10, max: 700 });
+      const member = this.join(run, "critic", input);
+      member.leftAt = now();
+      this.settleReview(run, sub, {
+        by: "critic",
+        threadId,
+        link: member.link,
+        model,
+        family: modelFamily(model),
+        sameFamily: Boolean(builder?.model) && modelFamily(builder.model) === modelFamily(model),
+        familyUnknown: !builder?.model,
+        startedByBuilder: Boolean(sub.startedByBuilder),
+        approach,
+        biggestProblem,
+        findings,
+      });
+      this.save(run);
+      this.dispatch();
+      return { recorded: true, next: "Your verdict is recorded. Stop here: do not fix anything or contact the builder." };
+    });
+  }
+
+  settleReview(run, sub, review) {
+    const attempt = this.attempt(run);
+    const record = { id: `r${run.reviews.length + 1}`, at: now(), submissionId: sub.id, attempt: attempt.n, ...review };
+    run.reviews.push(record);
+    sub.status = "judged";
+    sub.reviewId = record.id;
+    const fresh = [];
+    const ordered = [...record.findings].sort(
+      (a, b) => STAGES.indexOf(this.outcome(run, a.outcomeId).stage) - STAGES.indexOf(this.outcome(run, b.outcomeId).stage),
+    );
+    for (const finding of ordered) {
+      const o = this.outcome(run, finding.outcomeId);
+      if (finding.met === "yes" && this.stageOpen(run, o.stage)) {
+        o.status = "proven";
+        o.finding = "";
+        delete o.staleReason;
+        o.proof = {
+          submissionId: sub.id,
+          reviewId: record.id,
+          commit: sub.commit,
+          at: record.at,
+          by: record.by,
+          model: record.model,
+          weak: record.by === "critic" && (record.sameFamily || record.familyUnknown || record.startedByBuilder),
+          artifactIds: finding.artifactIds,
+          observation: finding.observation,
+        };
+        if (!attempt.proven.includes(o.id)) {
+          attempt.proven.push(o.id);
+          fresh.push(o.id);
+        }
+      } else {
+        o.status = finding.met === "no" ? "failed" : "unproven";
+        o.finding = finding.observation;
+        delete o.proof;
+      }
+    }
+    for (const t of run.tasks)
+      if (t.kind === "build" && t.status === "active" && t.outcomeIds.every((x) => this.outcome(run, x).status === "proven"))
+        Object.assign(t, { status: "done", updatedAt: now() });
+    const yes = record.findings.filter((f) => this.outcome(run, f.outcomeId).status === "proven").length;
+    this.event(
+      run,
+      "judged",
+      yes === record.findings.length ? `${record.by === "lead" ? "You" : "Critic"} confirmed ${yes} of ${yes}` : `${record.by === "lead" ? "You" : "Critic"} confirmed ${yes} of ${record.findings.length}: ${record.biggestProblem || record.findings.find((f) => f.met !== "yes").observation}`,
+      record.by,
+      { reviewId: record.id },
+    );
+    attempt.dry = fresh.length || yes === record.findings.length ? 0 : attempt.dry + 1;
+    if (run.outcomes.every((o) => o.status === "proven")) return this.markReady(run);
+    if (record.approach === "doubtful" || attempt.dry >= NO_PROGRESS)
+      this.decide(run, {
+        kind: "approach",
+        title: record.approach === "doubtful" ? "The critic doubts the approach" : `${attempt.dry} rounds in a row proved nothing new`,
+        detail: record.biggestProblem,
+        reviewId: record.id,
+        options: [
+          { id: "fresh", label: "Start a different approach", effect: "Clears old proof, parks open tasks and keeps every commit in Git." },
+          { id: "continue", label: "Keep going", effect: "The builder fixes the listed problem and submits again." },
+          { id: "rethink", label: "Change the outcomes", effect: "The builder proposes new outcomes for you to agree." },
+        ],
+        recommended: record.approach === "doubtful" ? "fresh" : "",
+      });
+    else if (run.reviews.length >= run.limits.rounds)
+      this.decide(run, {
+        kind: "limit",
+        title: `${run.reviews.length} review rounds used`,
+        detail: `${run.outcomes.filter((o) => o.status === "proven").length} of ${run.outcomes.length} outcomes are proven. ${record.biggestProblem}`,
+        options: [
+          { id: "more", label: "Allow four more", effect: "The builder continues." },
+          { id: "pause", label: "Pause here", effect: "Stops the team. Nothing is lost." },
+        ],
+      });
+    this.wakeBuilder(run, `the verdict is in: ${yes} of ${record.findings.length} confirmed.`);
+  }
+
+  markReady(run) {
+    for (const d of this.openDecisions(run)) if (["ready", "approach", "limit"].includes(d.kind)) d.status = "replaced";
+    this.decide(run, {
+      kind: "ready",
+      title: "Ready for you",
+      detail: this.current(run)?.knownGaps ? `Known gaps: ${this.current(run).knownGaps}` : "",
+      submissionId: this.current(run)?.id,
+      options: [
+        { id: "accept", label: "Accept the result", effect: "Finishes the run and lets the builder deliver." },
+        { id: "back", label: "Send it back", effect: "Your note goes to the builder and every outcome is checked again.", needsText: true },
+      ],
+    });
+    this.wakeBuilder(run, "every outcome is proven. It is now with the lead.");
+  }
+
+  // Outcomes, risks, reports, messages
+
+  outcomes(id, input, actor) {
+    const run = this.live(id);
+    const decision = this.proposeOutcomes(run, input, actor);
+    if (actor !== "human") this.touch(run);
+    else if (run.agreedAt) this.message(run, "I changed the agreed outcomes. Check them before you continue.", "answer");
+    this.save(run);
+    this.dispatch();
+    return { ...(decision && { decisionId: decision.id }), next: this.next(run).next };
+  }
+
+  risk(id, input) {
+    const run = this.live(id);
+    let item = input.id ? run.risks.find((r) => r.id === input.id) || fail(`No risk called ${input.id}`) : null;
+    const status = oneOf(input.status || item?.status || "open", ["open", "watching", "resolved"], "status");
+    const change = { status, updatedAt: now() };
+    if (!item || input.title !== undefined) change.title = text(input.title, "title", { max: 160 });
+    if (!item || input.plan !== undefined) change.plan = text(input.plan, "plan (what you will do about it)", { min: 8, max: 400 });
+    if (status === "resolved") change.resolution = text(input.resolution ?? item?.resolution, "resolution", { min: 8, max: 400 });
+    if (!item) {
+      if (run.risks.filter((r) => r.status !== "resolved").length >= 8) fail("Eight risks are open. Resolve or merge some first.");
+      item = { id: `k${run.risks.length + 1}`, at: now() };
+      run.risks.push(item);
+      this.event(run, "risk", change.title, "builder");
+    } else if (item.status !== status && status === "resolved") this.event(run, "risk_resolved", item.title, "builder");
+    Object.assign(item, change);
+    this.touch(run);
+    this.save(run);
+    return { id: item.id, status, ...this.unread(run) };
+  }
+
+  report(id, input) {
+    const run = this.live(id);
+    const report = { id: uid("p"), at: now(), text: text(input.text, "text", { max: 900 }) };
+    if (input.replyTo) {
+      const message = run.messages.find((m) => m.id === input.replyTo) || fail(`No message called ${input.replyTo}`);
+      Object.assign(message, { status: "done", reply: report.text, doneAt: now() });
+      message.seenAt ||= now();
+      report.replyTo = message.id;
+    }
+    run.reports.push(report);
+    if (run.reports.length > 80) run.reports.shift();
+    this.touch(run);
+    this.save(run);
+    return { ok: true, ...this.unread(run) };
+  }
+
+  message(run, body, kind = "note") {
+    const message = { id: uid("n"), at: now(), text: body, kind, status: "sent" };
+    run.messages.push(message);
+    if (run.messages.length > 120) run.messages.shift();
+    this.wakeBuilder(run, `the lead says: ${body}`, 0);
+    return message;
+  }
+
+  tell(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    const message = this.message(run, text(input.text, "text", { max: 3000 }));
+    this.event(run, "message", message.text.slice(0, 160), "lead");
+    this.save(run);
+    this.dispatch();
+    return { id: message.id };
+  }
+
+  explore(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    const idea = text(input.text, "idea", { min: 5, max: 3000 });
+    this.push(run, "explore", "t3_thread_launch", {
+      title: `Explore · ${idea.split("\n")[0]}`.slice(0, 100),
+      message: explorePrompt(run, idea),
+      ...this.place(run, this.config.builder),
+    });
+    this.save(run);
+    this.dispatch();
+    return { ok: true };
+  }
+
+  // Pausing and closing
+
+  doPause(run, reason, by) {
+    if (run.status === "paused") return;
+    run.pausedFrom = run.status;
+    run.status = "paused";
+    run.pausedReason = reason;
+    run.pausedAt = now();
+    for (const item of run.outbox)
+      if (item.state === "pending" && item.kind !== "interrupt") item.state = item.kind === "wake" ? "cancelled" : "held";
+    const sub = this.current(run);
+    const threads = [this.builder(run)?.threadId, ...run.members.filter((m) => m.role === "scout" && !m.leftAt).map((m) => m.threadId), sub?.status === "review" && sub.criticThreadId];
+    for (const threadId of new Set(threads.filter(Boolean)))
+      this.push(run, "interrupt", "t3_thread_interrupt", {
+        threadId,
+        ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+        stop: true,
+        reason: `Paused in Agent Team Studio: ${reason}`,
+      });
+    this.event(run, "paused", `Paused: ${reason}`, by);
+  }
+
+  /** Anyone may stop the team. Only the lead starts it again. */
+  pause(id, input, actor) {
+    const run = this.live(id);
+    if (run.status === "done") fail("This run is finished.", 409);
+    this.doPause(run, maybe(input.reason, "reason", 300) || "No reason given", actor === "human" ? "lead" : "builder");
+    this.save(run);
+    this.dispatch();
+    return { status: run.status };
+  }
+
+  resume(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    if (run.status !== "paused") fail("The run is not paused.", 409);
+    run.status = run.pausedFrom || "running";
+    delete run.pausedReason;
+    this.event(run, "resumed", "Resumed", "lead");
+    let critic = false;
+    for (const item of run.outbox)
+      if (item.kind === "interrupt" && item.state === "pending") item.state = "cancelled";
+      else if (item.state === "held") {
+        item.state = "pending";
+        item.notBefore = now();
+        critic ||= item.kind === "launch_critic";
+      }
+    const sub = this.current(run);
+    // The pause stopped a critic mid-read, so judge again with a fresh one.
+    if (sub?.status === "review" && !critic && run.team !== "solo") this.launchCritic(run, sub);
+    const member = this.builder(run);
+    if (member) member.lastSeenAt = now();
+    this.message(run, `Resumed. ${maybe(input.note, "note", 1000) || "Carry on from where you stopped."}`, "answer");
+    this.save(run);
+    this.dispatch();
+    return { status: run.status };
+  }
+
+  /** For a builder thread that died or lost its way. The new one picks up from studio_next. */
+  replaceBuilder(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    if (["paused", "done"].includes(run.status)) fail(`The run is ${run.status}.`, 409);
+    const member = this.builder(run);
+    if (member) {
+      if (member.threadId)
+        this.push(run, "interrupt", "t3_thread_interrupt", {
+          threadId: member.threadId,
+          ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+          stop: true,
+          reason: "A new builder takes over in Agent Team Studio",
+        });
+      member.leftAt = now();
+    }
+    this.push(run, "launch_builder", "t3_thread_launch", {
+      title: `Build · ${run.title}`.slice(0, 120),
+      message: builderPrompt(run),
+      ...this.place(run, this.config.builder),
+    });
+    this.event(run, "builder_changed", "You asked for a new builder", "lead");
+    this.save(run);
+    this.dispatch();
+    return { ok: true };
+  }
+
+  freshStart(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    if (!run.agreedAt || run.status === "paused") fail("Agree the outcomes and resume first.", 409);
+    this.startFresh(run, text(input.reason, "reason", { min: 5, max: 500 }));
+    this.save(run);
+    this.dispatch();
+    return { status: run.status };
+  }
+
+  settle(id, { settled = true }, actor) {
+    this.needHuman(actor);
+    const run = this.get(id);
+    if (run.legacy) fail("Older runs are read-only records.", 409);
+    if (settled && ["running", "agreeing"].includes(run.status)) this.doPause(run, "Put away", "lead");
+    run.settled = Boolean(settled);
+    this.event(run, settled ? "put_away" : "reopened", settled ? "Put away" : "Reopened", "lead");
+    this.save(run);
+    this.dispatch();
+    return { settled: run.settled };
+  }
+
+  /** Deleting moves the run to runs/archive, so a wrong click can be undone by hand. */
+  remove(id, actor) {
+    this.needHuman(actor);
+    const run = this.get(id);
+    if (!run.legacy && ["running", "agreeing"].includes(run.status) && !run.settled) fail("Pause or put the run away first.", 409);
+    const archive = path.join(this.runsDir, "archive");
+    fs.mkdirSync(archive, { recursive: true });
+    const from = run.legacy ? path.join(this.runsDir, run.file) : this.dir(run);
+    fs.renameSync(from, path.join(archive, `${Date.now()}-${path.basename(from)}`));
+    this.runs.delete(id);
+    this.emit("run", { id, deleted: true });
+    return { archived: true };
+  }
+
+  seen(id, input, actor) {
+    this.needHuman(actor);
+    const run = this.get(id);
+    if (run.legacy) return { ok: true };
+    const at = Date.parse(input.at);
+    if (at && at <= Date.now() && at > (Date.parse(run.seenAt) || 0)) {
+      run.seenAt = new Date(at).toISOString();
+      this.save(run);
+    }
+    return { ok: true };
+  }
+
+  // Outbox: what Studio wants T3 to do. Items survive restarts and are confirmed, not assumed.
+
+  push(run, kind, tool, args, extra = {}) {
+    const item = {
+      id: uid("x"),
+      at: now(),
+      kind,
+      tool,
+      args,
+      state: "pending",
+      tries: 0,
+      notBefore: now(),
+      threadId: args.threadId || "",
+      ...extra,
+    };
+    item.args = { ...args, clientRequestId: `studio-${item.id}` };
+    run.outbox = run.outbox.filter((i) => ["pending", "claimed", "held", "failed"].includes(i.state) || age(i.at) < 60 * MINUTE);
+    run.outbox.push(item);
+    return item;
+  }
+
+  wakeBuilder(run, reason, delay = WAKE_DELAY) {
+    const member = this.builder(run);
+    if (!member?.threadId || run.status === "paused") return;
+    const pending = run.outbox.find((i) => i.kind === "wake" && i.state === "pending" && i.threadId === member.threadId);
+    const reasons = [...(pending?.reasons || []), reason].slice(-4);
+    const body = wake(run, reasons.join("\n"));
+    const notBefore = new Date(Date.now() + delay).toISOString();
+    if (pending) {
+      pending.args.message = body;
+      pending.reasons = reasons;
+      if (notBefore < pending.notBefore) pending.notBefore = notBefore;
+      return;
+    }
+    this.push(run, "wake", "t3_thread_send", {
+      threadId: member.threadId,
+      ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+      mode: "auto",
+      message: body,
+    }, { reasons, notBefore });
+  }
+
+  route() {
+    return hasBridge(this.env) && !this.bridgeBroken ? "bridge" : this.env.STUDIO_WEBHOOK_URL ? "webhook" : "none";
+  }
+
+  offerToBuilder(item) {
+    return this.route() === "none" || age(item.at) > LEASE;
+  }
+
+  due(item) {
+    if (item.state === "claimed" && Date.parse(item.claimUntil) < Date.now()) item.state = "pending";
+    return item.state === "pending" && Date.parse(item.notBefore) <= Date.now();
+  }
+
+  async dispatch() {
+    if (this.dispatching) return (this.dispatchAgain = true);
+    this.dispatching = true;
+    try {
+      let notify = false;
+      for (const run of [...this.runs.values()].filter((r) => !r.legacy)) {
+        for (const item of run.outbox) {
+          if (!this.due(item)) continue;
+          const route = this.route();
+          if (route === "bridge") {
+            item.state = "claimed";
+            item.claimUntil = new Date(Date.now() + LEASE).toISOString();
+            try {
+              this.confirm(run, item, { ok: true, result: await this.call(item.tool, item.args, this.env) });
+            } catch (error) {
+              // Bridge credentials expire with the turn that started this process.
+              this.bridgeBroken = error.message;
+              item.state = "pending";
+              notify ||= Boolean(this.env.STUDIO_WEBHOOK_URL);
+            }
+            this.save(run);
+          } else if (route === "webhook" && age(item.notifiedAt) > LEASE) {
+            if (item.tries >= 4) {
+              item.state = "failed";
+              item.error = "The T3 webhook never picked this up";
+              this.save(run);
+            } else {
+              item.tries += 1;
+              item.notifiedAt = now();
+              notify = true;
+              this.save(run);
+            }
+          }
+        }
+      }
+      if (notify)
+        await fetch(this.env.STUDIO_WEBHOOK_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "agent-team-studio", action: "outbox" }),
+          signal: AbortSignal.timeout(15_000),
+        }).then(
+          (r) => (this.webhookError = r.ok ? "" : `The T3 webhook answered ${r.status}`),
+          (e) => (this.webhookError = `The T3 webhook could not be reached: ${e.message}`),
+        );
+    } finally {
+      this.dispatching = false;
+      if (this.dispatchAgain) {
+        this.dispatchAgain = false;
+        setImmediate(() => this.dispatch());
+      }
+    }
+  }
+
+  confirm(run, item, { ok, result = {}, error = "" }) {
+    if (["done", "cancelled"].includes(item.state)) return;
+    if (!ok) {
+      item.error = String(error || "Unknown error").slice(0, 300);
+      item.tries += 1;
+      item.state = item.tries >= 3 ? "failed" : "pending";
+      item.notBefore = new Date(Date.now() + 30_000).toISOString();
+      return;
+    }
+    item.state = "done";
+    item.doneAt = now();
+    const threadId = threadIdOf(result.threadId || result.thread?.threadId || "");
+    const link = result.link || result.thread?.link || "";
+    const url = String(link).match(/t3-thread:\/\/[^)\s]+/)?.[0] || "";
+    if (item.kind === "launch_builder" && threadId) {
+      if (!this.builder(run)) this.join(run, "builder", { threadId, link: url, model: this.config.builder?.model });
+    } else if (item.kind === "launch_critic") {
+      const sub = run.submissions.find((s) => s.id === item.submissionId);
+      if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.config.critic?.model || "" });
+    } else if (item.kind === "explore")
+      this.event(run, "explore", "An idea thread is open", "studio", { link: url });
+  }
+
+  claimOutbox({ by = "dispatcher" } = {}) {
+    const items = [];
+    for (const run of this.runs.values()) {
+      if (run.legacy) continue;
+      let touched = false;
+      for (const item of run.outbox) {
+        if (items.length >= 6 || !this.due(item)) continue;
+        Object.assign(item, { state: "claimed", claimedBy: String(by).slice(0, 60), claimUntil: new Date(Date.now() + LEASE).toISOString() });
+        items.push({ runId: run.id, itemId: item.id, tool: item.tool, args: item.args });
+        touched = true;
+      }
+      if (touched) this.save(run);
+    }
+    return {
+      items,
+      next: items.length
+        ? "For each item call its T3 tool with exactly these args, then studio_outbox with action done and the returned threadId and link, or action failed with the error."
+        : "Nothing is waiting. Stop.",
+    };
+  }
+
+  ackOutbox(id, input) {
+    const run = this.get(id);
+    const item = run.outbox?.find((i) => i.id === input.itemId) || fail(`No outbox item called ${input.itemId}`, 404);
+    if (!item.claimedBy && item.kind === "launch_critic" && input.ok) {
+      // The builder started it, so the token passed through their hands. Say so on the proof.
+      const sub = run.submissions.find((s) => s.id === item.submissionId);
+      if (sub) sub.startedByBuilder = true;
+    }
+    this.confirm(run, item, { ok: input.ok, result: { threadId: input.threadId, link: input.link }, error: input.error });
+    this.save(run);
+    return { state: item.state };
+  }
+
+  retryOutbox(id, { itemId }, actor) {
+    this.needHuman(actor);
+    const run = this.live(id);
+    const item = run.outbox.find((i) => i.id === itemId && i.state === "failed") || fail("Nothing to retry.", 404);
+    Object.assign(item, { state: "pending", tries: 0, notBefore: now(), error: "" });
+    delete item.notifiedAt;
+    this.save(run);
+    this.dispatch();
+    return { ok: true };
+  }
+
+  // Watching for silence. No model is asked anything here.
+
+  async tick() {
+    for (const run of this.runs.values()) {
+      if (run.legacy || run.settled || run.status !== "running") continue;
+      const sub = this.current(run);
+      if (sub?.status === "review" && run.team !== "solo") {
+        const waiting = this.openDecisions(run).some((d) => ["critic", "judge"].includes(d.kind));
+        if (!waiting && age(sub.reviewStartedAt) > CRITIC_QUIET) {
+          this.decide(run, {
+            kind: "critic",
+            title: "The critic has gone quiet",
+            detail: `No verdict ${Math.round(CRITIC_QUIET / MINUTE)} minutes after the check passed.`,
+            options: [
+              { id: "relaunch", label: "Start a new critic", effect: "The old one can no longer answer." },
+              { id: "self", label: "I will judge it", effect: "Shows you the evidence and asks for your verdict." },
+            ],
+            recommended: "relaunch",
+          });
+          this.save(run);
+        }
+        continue;
+      }
+      if (this.blocking(run) || sub?.status === "checking") continue;
+      const member = this.builder(run);
+      if (!member?.threadId || member.nudgedAt || Date.parse(member.quietUntil) > Date.now()) continue;
+      if (age(member.lastSeenAt) > QUIET) {
+        member.nudgedAt = now();
+        this.wakeBuilder(run, "you have not checked in for a while. If you are mid-task, call studio_next with expectMinutes.", 0);
+        this.save(run);
+      }
+    }
+    await this.dispatch();
+    await this.sleepCheck();
+  }
+
+  /** True when the builder should be working but nothing has been heard from it. */
+  silent(run) {
+    const member = this.builder(run);
+    if (run.status !== "running" || this.blocking(run) || !member) return false;
+    if (["checking", "review"].includes(this.current(run)?.status)) return false;
+    return Boolean(member.nudgedAt) && age(member.nudgedAt) > 10 * MINUTE;
+  }
+
+  // Sleep when done. Counts Studio runs, and T3 threads when T3 can be asked.
+
+  setSleep(input, actor) {
+    this.needHuman(actor);
+    this.sleep = { armed: Boolean(input.armed), note: input.armed ? "Waiting for the team to finish" : "", quiet: 0 };
+    this.emit("sleep", this.sleep);
+    return this.sleep;
+  }
+
+  async sleepCheck(suspend = this.suspend) {
+    if (!this.sleep.armed || (this.sleep.checkedAt && age(this.sleep.checkedAt) < MINUTE)) return;
+    this.sleep.checkedAt = now();
+    const busy = [...this.runs.values()].filter(
+      (r) => !r.legacy && !r.settled && r.status === "running" && (!this.blocking(r) || ["checking", "review"].includes(this.current(r)?.status)),
+    );
+    let note = busy.length ? `Waiting for ${busy[0].title}` : "";
+    if (!note && this.route() === "bridge") {
+      try {
+        const res = await this.call("t3_thread_list", { statuses: ["running", "starting", "queued"], includeSubagents: true, limit: 20 }, this.env);
+        const open = (res.threads || []).filter((t) => !t.settled).length;
+        if (open) note = `Waiting for ${open} other T3 thread${open > 1 ? "s" : ""}`;
+      } catch {
+        note = "";
+      }
+    }
+    this.sleep.quiet = note ? 0 : (this.sleep.quiet || 0) + 1;
+    this.sleep.note = note || "Everything is quiet. Sleeping in a few minutes";
+    if (this.sleep.quiet > 5) {
+      this.sleep = { armed: false, note: "" };
+      suspend?.();
+    }
+    this.emit("sleep", this.sleep);
+  }
+}

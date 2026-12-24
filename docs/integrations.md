@@ -1,4 +1,4 @@
-﻿# Connecting a team
+# Connecting a team
 
 ## Agent reports
 

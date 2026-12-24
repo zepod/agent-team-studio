@@ -1,1031 +1,382 @@
-﻿import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import fs from "node:fs";
-import os from "node:os";
+import http from "node:http";
 import path from "node:path";
-import { StudioEngine } from "../src/engine.mjs";
-import { loadTemplates } from "../src/templates.mjs";
-import { createServer, loadWorkspaceConfig } from "../src/server.mjs";
-import { runDeterministicGate } from "../src/harness.mjs";
+import { describe, it as test } from "node:test";
+import { inScope } from "../src/checks.mjs";
+import { TOOLS } from "../src/mcp-server.mjs";
+import { Studio, modelFamily } from "../src/studio.mjs";
+import { agreed, judge, outcomes, setup, settled, submit } from "./helpers.mjs";
 
-function setup(t) {
-  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-"));
-  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }));
-  const options = {
-    runsDir,
-    templates: loadTemplates("templates"),
-    config: loadWorkspaceConfig("config/workspace.json"),
-    env: { STUDIO_AUTO_SUMMARY: "0" },
-  };
-  return { engine: new StudioEngine(options), options };
-}
+const refused = async (promise, pattern) => assert.match((await promise).error, pattern);
 
-for (const templateId of [
-  "focused-team",
-  "game-dev",
-  "research-simulation",
-  "software-engineering",
-])
-  test(templateId + " demo and complete preview", async (t) => {
-    const { engine: e } = setup(t);
-    const demo = e.createDemoRun(templateId);
-    assert.equal(demo.templateId, templateId);
-    assert.ok(demo.backlog.length >= 3);
-    const r = e.createRun({ templateId, options: { fastDryRun: true } });
-    await e.advance(r.id);
-    assert.equal(r.currentNode, "gate_design");
-    assert.ok(r.traceability.length);
-    await e.resolveHumanGate(r.id, { action: "approve" });
-    assert.equal(r.currentNode, "gate_review", r.nodes[r.currentNode]?.error);
-    assert.ok(r.backlog[0].acceptanceCriteria.length);
-    assert.equal(r.healthAudits.length, 0);
-    await e.resolveHumanGate(r.id, { action: "accept" });
-    assert.equal(r.status, "completed");
-  });
-
-test("director short reports persist, deduplicate, and replace summary/history", async (t) => {
-  const { engine: e, options } = setup(t),
-    r = e.createDemoRun();
-  assert.ok(r.directorReports.length >= 1);
-
-  const first = e.addDirectorReport(r.id, {
-    author: "director",
-    model: "gpt-6.3-astra",
-    text: "Verified outbreak containment on seed 22. Next: shelter and grazing pass.",
-  });
-  assert.equal(first.report.headline, "Verified outbreak containment on seed 22.");
-
-  const dup = e.addDirectorReport(r.id, {
-    author: "director",
-    model: "gpt-6.3-astra",
-    text: "Verified outbreak containment on seed 22. Next: shelter and grazing pass.",
-  });
-  assert.equal(dup.deduplicated, true);
-
-  const saved = new StudioEngine(options).getRun(r.id);
-  assert.equal(saved.directorReports[0].headline, "Verified outbreak containment on seed 22.");
-  assert.equal(e.summarizeRun(saved).latestReport.text, first.report.text);
-  assert.equal(saved.teamSummary, undefined);
-  assert.equal(saved.statusHistory, undefined);
+describe("studio", { concurrency: 6 }, () => {
+test("a goal goes from brief to proof to acceptance", async (t) => {
+  const ctx = await setup(t);
+  const { id, run, url } = await agreed(ctx);
+  assert.equal(run.status, "running");
+  const next = await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  assert.equal(next.state, "choose");
+  await ctx.agent(`${url}/task`, { title: "Grow neighbours", doneWhen: "They grow", status: "active", outcomeIds: ["core"] });
+  await submit(ctx, url, run);
+  assert.equal(run.submissions[0].check.status, "passed");
+  assert.equal(run.outbox.find((i) => i.kind === "launch_critic").args.modelSelection.model, "gemini-neon");
+  await judge(ctx, url, run);
+  assert.equal(run.outcomes[0].status, "proven");
+  assert.equal(run.tasks[0].status, "done", "the linked task closes itself");
+  await submit(ctx, url, run, ["core", "steady"]);
+  await judge(ctx, url, run);
+  const ready = run.decisions.find((d) => d.kind === "ready" && d.status === "open");
+  assert.ok(ready);
+  assert.equal((await ctx.lead("/api/runs")).runs[0].headline.title, "Ready for you");
+  await ctx.lead(`${url}/answer`, { decisionId: ready.id, choice: "accept" });
+  assert.equal(run.status, "done");
+  assert.equal(run.acceptedCommit, run.submissions.at(-1).commit);
+  const reloaded = new Studio({ config: ctx.studio.config, recipes: ctx.studio.recipes, runsDir: ctx.runsDir, env: {}, timers: false });
+  assert.equal(reloaded.get(id).status, "done");
 });
 
-test("syncDirectorReports pulls main thread conversation without duplicates", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-director-sync",
-    title: "Director thread sync",
-    goal: "Keep rightbar synced with main thread",
-    context: { controlThreadId: "thread-main-1" },
-  });
-
-  const fetchMessages = async (threadId) => {
-    assert.equal(threadId, "thread-main-1");
-    return {
-      threadId,
-      link: "[Main](t3-thread://v2/env/thread-main-1)",
-      model: "gpt-6.3-astra",
-      messages: [
-        {
-          position: 5,
-          author: "director",
-          model: "gpt-6.3-astra",
-          text: "Packaged build ready. Two checks passed; one risk remains open.",
-          at: "2026-12-23T02:10:00.000Z",
-        },
-        {
-          position: 3,
-          author: "user",
-          model: "You",
-          text: "Keep the meadow open without quotas.",
-          at: "2026-12-23T02:05:00.000Z",
-        },
-      ],
-    };
-  };
-
-  const first = await e.syncDirectorReports(r.id, { fetchMessages });
-  assert.equal(first.synced, 2);
-  assert.equal(r.directorReports.length, 2);
-  assert.equal(r.directorReports[0].position, 5);
-  assert.equal(r.directorReports[1].author, "user");
-  assert.equal(r.context.controlThreadLink, "[Main](t3-thread://v2/env/thread-main-1)");
-
-  const second = await e.syncDirectorReports(r.id, { fetchMessages });
-  assert.equal(second.synced, 0);
-  assert.equal(r.directorReports.length, 2);
+test("agents cannot do what only the lead may do", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  for (const [action, body] of [
+    ["resume", {}], ["tell", { text: "hi" }], ["fresh-start", { reason: "because" }], ["settle", {}],
+    ["delete", {}], ["dispute", {}], ["replace-builder", {}], ["explore", { text: "an idea" }], ["seen", {}],
+  ])
+    await refused(ctx.agent(`${url}/${action}`, body, 403), /Only the lead/);
+  await refused(ctx.agent("/api/sleep", { armed: true }, 403), /Only the lead/);
+  const names = JSON.stringify(TOOLS);
+  assert.doesNotMatch(names, /override|force|updatedBy|extend/i);
+  // Agreed outcomes cannot be edited or marked proven, only proposed.
+  await refused(ctx.agent(`${url}/outcomes`, { outcomes }, 400), /reason/);
+  await ctx.agent(`${url}/outcomes`, { outcomes: [{ ...outcomes[0], status: "proven", check: "Look at any capture at all" }], reason: "The check is too hard to meet" });
+  assert.equal(run.outcomes.length, 2);
+  assert.equal(run.outcomes[0].status, "unproven");
+  assert.equal(run.decisions.at(-1).kind, "brief_change");
 });
 
-test("pause retains checks, risk progress and checkpoint", async (t) => {
-  const { engine: e } = setup(t),
-    r = e.createDemoRun();
-  const b = r.backlog[0],
-    x = r.risks[0];
-  e.updateTaskCriterion(r.id, {
-    taskId: b.id,
-    criterionId: b.acceptanceCriteria[1].id,
-    status: "passed",
-  });
-  e.upsertRisk(r.id, { ...x, status: "resolved", resolutionNote: "Tested" });
-  await e.pauseTeam(r.id);
-  assert.ok(r.paused && r.history.length >= 2);
-  await e.resumeTeam(r.id);
-  assert.equal(b.acceptanceCriteria[1].status, "passed");
-  assert.equal(r.risks[0].history.at(-1).status, "resolved");
+test("evidence must exist, be committed and match an open stage", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const commit = ctx.commit();
+  const file = ctx.evidence("a.txt");
+  const body = { commit, summary: "Neighbours grow.", knownGaps: "One seed only", claims: [{ outcomeId: "core", artifacts: [{ path: file }] }] };
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [] }] }, 400), /evidence files/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [{ path: "missing.png" }] }] }, 400), /not found/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [{ path: ctx.evidence("empty.txt", "") }] }] }, 400), /empty/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [{ path: ctx.evidence(".env.local", "SECRET=1") }] }] }, 400), /secret/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [{ path: path.join(ctx.repo, "../../../../../../..", "Windows/win.ini") }] }] }, 400), /inside the project|not found/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, commit: "deadbeef" }, 400), /does not exist/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, knownGaps: "" }, 400), /knownGaps/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "steady", artifacts: [{ path: file }] }] }, 409), /locked/);
+  await ctx.agent(`${url}/submit`, body);
+  await settled(run);
+  fs.writeFileSync(file, "changed later");
+  const kept = run.submissions[0].artifacts[0];
+  assert.notEqual(fs.readFileSync(path.join(ctx.studio.dir(run), "evidence", kept.file), "utf8"), "changed later");
 });
 
-test("reject unsafe import names and unverified live candidates", async (t) => {
-  const { engine: e } = setup(t);
-  assert.throws(() => e.importLiveRun({ id: "../bad" }));
-  assert.throws(() => e.createRun({ mode: "live" }), /verifyCommand/);
-  await assert.rejects(
-    runDeterministicGate({
-      run: { id: "live", mode: "live" },
-      generatorResults: [{ output: {} }],
-      workspaceLock: e.workspaceLock,
-      config: {},
-    }),
-    /verifyCommand/,
-  );
-  assert.equal(e.workspaceLock.status().locked, false);
+test("a failing check never reaches the critic", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run, ["core"], ctx.commit("broken", "x"));
+  assert.equal(sub.status, "check_failed");
+  assert.ok(!run.outbox.some((i) => i.kind === "launch_critic"));
+  assert.equal((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).state, "fix_check");
+  assert.equal(ctx.git("worktree", "list").split("\n").length, 1, "the clean copy is removed");
 });
 
-test("HTTP accepts local JSON and rejects cross-origin changes", async (t) => {
-  const { options } = setup(t);
-  const { server, engine } = createServer({
-    runsDir: options.runsDir,
-    configPath: "config/workspace.json",
-  });
-  engine.env = { STUDIO_AUTO_SUMMARY: "0" };
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-
-  const url = "http://127.0.0.1:" + server.address().port + "/api/runs/demo";
-  const req = {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: "{}",
-  };
-  assert.equal(
-    (
-      await fetch(url, {
-        ...req,
-        headers: { ...req.headers, origin: "https://example.org" },
-      })
-    ).status,
-    403,
-  );
-  assert.equal((await fetch(url, req)).status, 201);
-  const created = await (await fetch(url, req)).json();
-  const delUrl =
-    "http://127.0.0.1:" +
-    server.address().port +
-    "/api/runs/" +
-    created.run.id;
-  assert.equal(
-    (
-      await fetch(delUrl, {
-        method: "DELETE",
-        headers: { origin: "https://example.org" },
-      })
-    ).status,
-    403,
-  );
-  assert.equal((await fetch(delUrl, { method: "DELETE" })).status, 200);
-  assert.equal(engine.getRun(created.run.id), null);
-  await new Promise((resolve) => server.close(resolve));
+test("the critic reads cold, from another thread, and must cite evidence", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run);
+  const seen = JSON.stringify([
+    await ctx.agent(`${url}/next`, { threadId: "builder-1" }), await ctx.agent(`${url}/brief`), await ctx.lead(url),
+  ]);
+  assert.ok(!seen.includes(sub.token), "the critic's token is not shown to anyone else");
+  const finding = { outcomeId: "core", met: "yes", observation: "Two neighbours are clearly taller.", triedToBreak: "Compared them without labels.", artifactIds: [sub.artifacts[0].id] };
+  const verdict = { token: sub.token, threadId: "critic-x", model: "gemini-neon", findings: [finding], approach: "sound", biggestProblem: "Only one seed was shown." };
+  await refused(ctx.agent(`${url}/verdict`, verdict, 400), /Open the packet/);
+  const packet = await ctx.agent(`${url}/packet`, { token: sub.token });
+  assert.ok(!JSON.stringify(packet).includes(sub.summary), "the builder's summary is withheld");
+  assert.equal(packet.knownGaps, "Only tested one seed.");
+  await refused(ctx.agent(`${url}/verdict`, { ...verdict, token: "guess" }, 403), /token/);
+  await refused(ctx.agent(`${url}/verdict`, { ...verdict, threadId: "builder-1" }, 403), /different thread/);
+  await refused(ctx.agent(`${url}/verdict`, { ...verdict, findings: [{ ...finding, artifactIds: [] }] }, 400), /cite/);
+  await refused(ctx.agent(`${url}/verdict`, { ...verdict, findings: [] }, 400), /exactly one finding/);
+  await ctx.agent(`${url}/verdict`, verdict);
+  await refused(ctx.agent(`${url}/verdict`, verdict, 409), /judged/);
+  assert.equal(run.outcomes[0].proof.weak, false);
+  await submit(ctx, url, run, ["core"]);
+  const again = run.submissions.at(-1);
+  await ctx.agent(`${url}/packet`, { token: again.token });
+  await refused(ctx.agent(`${url}/verdict`, { ...verdict, token: again.token, findings: [{ ...finding, artifactIds: [again.artifacts[0].id] }] }, 403), /fresh critic/);
 });
 
-test("running or resuming a live team reconciles paused members and dispatches full roster", async (t) => {
-  const { engine: e } = setup(t);
-  const posted = [];
-  e.env = { STUDIO_AUTO_SUMMARY: "0", STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" };
-  e.postToStudioWebhook = async (payload) => {
-    posted.push(payload);
-    return true;
-  };
-
-  const r = e.importLiveRun({
-    id: "live-team-sync",
-    title: "Integrated milestone",
-    goal: "Deliver verified milestone with active reviewer and criteria",
-    status: "running",
-    paused: false,
-    boundScheduleIds: ["sched-reviewer"],
-    context: { controlThreadId: "thread-director" },
-    teamMembers: [
-      {
-        id: "reviewer",
-        role: "reviewer",
-        label: "Strategic Reviewer",
-        threadId: "thread-reviewer",
-        scheduleIds: ["sched-reviewer"],
-        status: "paused",
-      },
-      {
-        id: "worker",
-        role: "worker",
-        label: "Implementer",
-        threadId: "thread-worker",
-        status: "active",
-      },
-      {
-        id: "old-worker",
-        role: "worker",
-        label: "Retired Worker",
-        threadId: "thread-retired",
-        status: "retired",
-      },
-    ],
-    backlog: [
-      { id: "t1", title: "Sharp task", bucket: "active", acceptanceCriteria: ["Pass check"] },
-      { id: "t2", title: "Missing criteria task", bucket: "next", acceptanceCriteria: [] },
-    ],
-  });
-
-  // Allow microtask webhook dispatch from importLiveRun to flush
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(
-    r.teamMembers.find((m) => m.id === "reviewer").status,
-    "active",
-  );
-  assert.equal(
-    r.teamMembers.find((m) => m.id === "old-worker").status,
-    "retired",
-  );
-  assert.equal(posted.length, 1);
-  assert.equal(posted[0].action, "resume_team");
-  assert.deepEqual(
-    posted[0].threadIds.sort(),
-    ["thread-director", "thread-reviewer", "thread-worker"],
-  );
-  assert.deepEqual(posted[0].scheduleIds, ["sched-reviewer"]);
-
-  const summary = e.summarizeRun(r);
-  assert.equal(summary.activeMembersCount, 3);
-  assert.equal(summary.pausedMembersCount, 0);
-  assert.equal(summary.tasksWithoutCriteriaCount, 1);
-
-  await e.pauseTeam(r.id, { reason: "Pause all" });
-  assert.equal(r.teamMembers.find((m) => m.id === "reviewer").status, "paused");
-  assert.equal(posted.at(-1).action, "pause_team");
-  assert.ok(posted.at(-1).threadIds.includes("thread-reviewer"));
-
-  await e.resumeTeam(r.id, { resumeNote: "Resume all" });
-  assert.equal(r.teamMembers.find((m) => m.id === "reviewer").status, "active");
-  assert.equal(posted.at(-1).action, "resume_team");
-  assert.ok(posted.at(-1).threadIds.includes("thread-reviewer"));
-  assert.ok(posted.at(-1).scheduleIds.includes("sched-reviewer"));
+test("a critic from the builder's model family counts as weaker proof", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  await judge(ctx, url, run, "yes", { model: "claude-sonnet" });
+  const view = await ctx.lead(url);
+  assert.match(view.outcomes[0].weakReason, /also a Claude model/);
+  assert.equal(modelFamily("gemini-4-neon"), "Gemini");
+  assert.equal(modelFamily("gpt-6.3-astra"), "GPT");
 });
 
-test("validateTeamAlignment and reconcileTeam enforce team definition including T3 threads", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-definition-check",
-    title: "Aligned team",
-    goal: "Ensure team works as defined",
-    status: "running",
-    paused: false,
-    boundScheduleIds: ["sched-legacy-poll"],
-    teamDefinition: {
-      coordinationMode: "event-driven",
-      singleWriter: true,
-      allowPollingSchedules: false,
-      requireTaskCriteria: true,
-      requireMemberThreads: true,
-      requiredRoles: ["director", "worker", "auditor"],
-    },
-    teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
-      { id: "worker-1", role: "worker", label: "Worker 1", threadId: "t-w1", status: "active" },
-      { id: "worker-2", role: "worker", label: "Worker 2", threadId: "t-w2", status: "active" },
-      { id: "auditor", role: "auditor", label: "Auditor", threadId: null, status: "active" },
-    ],
-    backlog: [{ id: "t1", title: "Task 1", bucket: "active", acceptanceCriteria: ["Measurable check"] }],
-  });
-
-  const before = e.validateTeamAlignment(r);
-  assert.equal(before.aligned, false);
-  const codes = before.issues.map((i) => i.code);
-  assert.ok(codes.includes("duplicate_writer"));
-  assert.ok(codes.includes("missing_member_thread"));
-  assert.ok(codes.includes("unexpected_polling_schedule"));
-
-  const reconciled = await e.reconcileTeam(r.id, {
-    pruneDisallowedSchedules: true,
-    teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
-      { id: "worker-1", role: "worker", label: "Worker 1", threadId: "t-w1", status: "active" },
-      { id: "worker-2", role: "worker", label: "Worker 2", threadId: "t-w2", status: "retired" },
-      { id: "auditor", role: "auditor", label: "Auditor", threadId: "t-aud", status: "active" },
-    ],
-  });
-
-  assert.deepEqual(reconciled.prunedSchedules, ["sched-legacy-poll"]);
-  assert.equal(reconciled.alignment.aligned, true);
-  assert.equal(reconciled.alignment.issueCount, 0);
+test("newer code reopens proof only where it could matter", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx, { outcomes: [outcomes[0], { ...outcomes[0], id: "menu", title: "The menu opens", scope: ["ui"] }] });
+  await submit(ctx, url, run, ["core", "menu"]);
+  await judge(ctx, url, run, { core: "yes", menu: "yes" });
+  assert.equal(run.decisions.at(-1).kind, "ready");
+  await submit(ctx, url, run, ["menu"], ctx.commit("ui/menu.txt"));
+  assert.equal(run.outcomes[0].status, "proven", "src did not change");
+  assert.equal(run.outcomes[1].status, "recheck");
+  await judge(ctx, url, run);
+  await submit(ctx, url, run, ["menu"], ctx.commit("src/a.txt"));
+  assert.equal(run.outcomes[0].status, "recheck");
+  assert.match(run.outcomes[0].staleReason, /src\/a.txt changed/);
+  await judge(ctx, url, run);
+  assert.ok(!run.decisions.some((d) => d.kind === "ready" && d.status === "open"), "not ready while one needs a recheck");
+  assert.ok(inScope("src/x/y.cs", ["src"]) && !inScope("source/y.cs", ["src"]) && inScope("a/b/c.md", ["a/**/*.md"]));
 });
 
-test("criteria tiers, director desync, and source-doc drift are detected and cleared cleanly", async (t) => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-repo-"));
-  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-runs-"));
-  t.after(() => {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-    fs.rmSync(runsDir, { recursive: true, force: true });
-  });
-
-  const designDir = path.join(repoDir, "Design");
-  fs.mkdirSync(designDir, { recursive: true });
-  const docPath = path.join(designDir, "LivingWoodland.md");
-  fs.writeFileSync(docPath, "# Initial criteria\n- Broad outcome\n", "utf8");
-
-  const config = {
-    ...loadWorkspaceConfig("config/workspace.json"),
-    repoPath: repoDir,
-  };
-  const e = new StudioEngine({
-    runsDir,
-    templates: loadTemplates("templates"),
-    config,
-    env: { STUDIO_AUTO_SUMMARY: "0" },
-  });
-
-  const r = e.importLiveRun({
-    id: "live-criteria-sync",
-    title: "Criteria sync test",
-    goal: "Old goal",
-    status: "running",
-    paused: false,
-    teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", status: "active" },
-      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
-      { id: "critic", role: "consolidator", label: "Independent Critic", threadId: "t-cr", status: "active" },
-    ],
-    traceability: [
-      { title: "Task-level check only", rule: "Count constants", check: "Diff check", status: "open" },
-    ],
-    backlog: [
-      { id: "t1", title: "Active task", bucket: "active", phase: "core", acceptanceCriteria: ["Pass"] },
-    ],
-  });
-
-  // 1. Milestone-only criteria should trigger missing_goal_criteria
-  const initialAlign = e.validateTeamAlignment(r);
-  assert.ok(
-    initialAlign.issues.some((i) => i.code === "missing_goal_criteria"),
-    "Expected missing_goal_criteria when only milestone checks exist",
-  );
-
-  // 2. Updating criteria as user bumps version, syncs contract & sourceDoc hash, and flags criteria_director_desync
-  const upd = await e.updateCriteria(r.id, {
-    goal: "Believable living woodland with intuitive rules",
-    sourceDocs: ["Design/LivingWoodland.md"],
-    criteria: [
-      {
-        tier: "goal",
-        title: "Fluctuating homeostasis below ideal",
-        rule: "Untouched forest settles below ideal without breaking down.",
-        check: "Verified across 10-20 standard seeds.",
-        status: "open",
-      },
-    ],
-    updatedBy: "user",
-  });
-
-  assert.equal(r.goal, "Believable living woodland with intuitive rules");
-  assert.equal(r.context.contract.goal, r.goal);
-  assert.equal(r.context.contract.goalCriteria.length, 1);
-  assert.equal(upd.criteriaSync.goalCriteriaCount, 1);
-  assert.equal(upd.criteriaSync.milestoneCriteriaCount, 1);
-  assert.equal(upd.criteriaSync.pendingDirectorSync, true);
-  assert.ok(
-    upd.alignment.issues.some((i) => i.code === "criteria_director_desync"),
-  );
-  assert.ok(
-    !upd.alignment.issues.some((i) => i.code === "missing_goal_criteria"),
-  );
-
-  // 3. Director acknowledges criteria -> desync clears
-  const ack = e.acknowledgeCriteria(r.id, {
-    version: upd.criteriaSync.version,
-    actor: "director",
-    note: "Aligned with updated goal criteria",
-  });
-  assert.equal(ack.criteriaSync.pendingDirectorSync, false);
-  assert.equal(ack.alignment.aligned, true);
-
-  // 4. Editing the linked Design doc on disk triggers criteria_source_doc_drift
-  fs.writeFileSync(docPath, "# Updated criteria\n- Changed range\n", "utf8");
-  const drifted = e.validateTeamAlignment(r);
-  assert.ok(
-    drifted.issues.some((i) => i.code === "criteria_source_doc_drift"),
-    "Expected criteria_source_doc_drift after editing linked doc",
-  );
-
-  // 5. Re-syncing doc hashes clears the drift
-  const resynced = e.acknowledgeCriteria(r.id, {
-    actor: "director",
-    refreshSourceDocs: true,
-  });
-  assert.equal(resynced.criteriaSync.driftedDocs.length, 0);
-  assert.equal(resynced.alignment.aligned, true);
+test("no progress stops the loop and a fresh start clears old proof", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  await judge(ctx, url, run);
+  await submit(ctx, url, run, ["steady"]);
+  await judge(ctx, url, run, "no");
+  assert.ok(!run.decisions.some((d) => d.kind === "approach"));
+  await submit(ctx, url, run, ["steady"]);
+  await judge(ctx, url, run, "unclear");
+  const stop = run.decisions.at(-1);
+  assert.equal(stop.kind, "approach");
+  assert.equal((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).state, "waiting_for_lead");
+  await refused(ctx.agent(`${url}/submit`, {}, 409), /Waiting for the lead/);
+  await ctx.lead(`${url}/answer`, { decisionId: stop.id, choice: "fresh", note: "Rules are too tangled" });
+  assert.ok(run.outcomes.every((o) => o.status === "unproven" && !o.proof));
+  await refused(ctx.agent(`${url}/task`, { title: "Polish", doneWhen: "done now", status: "active", outcomeIds: ["steady"] }, 409), /proven first/);
+  await submit(ctx, url, run);
+  await judge(ctx, url, run, "no", { approach: "doubtful" });
+  assert.equal(run.decisions.at(-1).title, "The critic doubts the approach");
 });
 
-test("default teamDefinition is event-driven Focused Team (zero polling, WIP=1, Critic required)", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-default-focused",
-    title: "Focused event-driven default",
-    goal: "Zero polling, clear Lead Builder + Independent Critic checkpoints",
-    status: "running",
-    paused: false,
-    boundScheduleIds: ["sched-legacy-5m"],
-    teamMembers: [
-      { id: "director", role: "director", label: "Lead", threadId: "t-dir", status: "active" },
-      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
-    ],
-    backlog: [
-      { id: "t1", title: "Active core task", bucket: "active", phase: "core", acceptanceCriteria: ["Pass check"] },
-    ],
-  });
-
-  assert.equal(r.teamDefinition.coordinationMode, "event-driven");
-  assert.equal(r.teamDefinition.leadershipCheckInMinutes, 0);
-  assert.equal(r.teamDefinition.requireLeadershipSchedule, false);
-  assert.equal(r.teamDefinition.allowPollingSchedules, false);
-  assert.equal(r.teamDefinition.maxActiveTasks, 1);
-  assert.equal(r.teamDefinition.maxPatchesWithoutCoreProgress, 2);
-
-  const before = e.validateTeamAlignment(r);
-  assert.equal(before.aligned, false);
-  assert.ok(before.issues.some((i) => i.code === "unexpected_polling_schedule"));
-  assert.ok(before.issues.some((i) => i.code === "missing_required_role" && i.role === "consolidator"));
-
-  const reconciled = await e.reconcileTeam(r.id, {
-    pruneDisallowedSchedules: true,
-    teamMembers: [
-      { id: "director", role: "director", label: "Lead", threadId: "t-dir", status: "active" },
-      { id: "worker", role: "worker", label: "Lead Builder", threadId: "t-w", status: "active" },
-      { id: "critic", role: "consolidator", label: "Independent Critic", threadId: "t-cr", status: "active" },
-    ],
-  });
-
-  assert.deepEqual(reconciled.prunedSchedules, ["sched-legacy-5m"]);
-  assert.equal(reconciled.alignment.aligned, true);
+test("one build task at a time, scouts in parallel, no dependency loops", async (t) => {
+  const ctx = await setup(t);
+  const { url } = await agreed(ctx);
+  const add = (body, status) => ctx.agent(`${url}/task`, { doneWhen: "it is done", ...body }, status);
+  await add({ title: "A", status: "active", outcomeIds: ["core"] });
+  await refused(add({ title: "B", status: "active", outcomeIds: ["core"] }, 409), /one build task/);
+  for (const title of ["s1", "s2", "s3"]) await add({ title, kind: "scout", status: "active", threadId: title });
+  await refused(add({ title: "s4", kind: "scout", status: "active" }, 409), /At most 3/);
+  const c = await add({ title: "C", dependsOn: ["t1"] });
+  await refused(add({ id: c.id, status: "active", outcomeIds: ["core"] }, 409), /one build task|Waiting on/);
+  await refused(ctx.agent(`${url}/task`, { id: "t1", dependsOn: [c.id] }, 400), /loop/);
+  await refused(ctx.agent(`${url}/next`, { threadId: "someone-else" }, 409), /Only one agent may build/);
 });
 
-test("settling a goal preserves it for analysis/reopening and steer reports increment interventions", async (t) => {
-  const { engine: e, options } = setup(t);
-  const r = e.createDemoRun();
-  const beforeSteers = r.interventions.length;
-
-  e.addDirectorReport(r.id, {
-    author: "director",
-    kind: "steer",
-    model: "gemini-4-neon",
-    text: "Caught mis-aimed cut hitting pine 5746 instead of 3085; rerun with Follow aiming.",
-  });
-  assert.equal(r.interventions.length, beforeSteers + 1);
-  assert.equal(e.summarizeRun(r).interventionsCount, beforeSteers + 1);
-
-  const settled = e.settleRun(r.id, { settled: true });
-  assert.equal(settled.settled, true);
-  assert.ok(settled.settledAt);
-  assert.ok(e.getRun(r.id), "Settled goal must remain accessible on disk and in memory");
-  assert.equal(e.summarizeRun(r).settled, true);
-
-  const reloaded = new StudioEngine(options).getRun(r.id);
-  assert.equal(reloaded.settled, true);
-
-  const reopened = e.settleRun(r.id, { settled: false });
-  assert.equal(reopened.settled, false);
-  assert.equal(reopened.settledAt, null);
+test("relayed answers are quoted, labelled and can be taken back", async (t) => {
+  const ctx = await setup(t);
+  const { runId } = await ctx.agent("/api/runs", { title: "Forest", goal: "A forest that visibly responds", threadId: "b", outcomes });
+  const run = ctx.studio.get(runId);
+  const url = `/api/runs/${runId}`;
+  const decisionId = run.decisions[0].id;
+  await refused(ctx.agent(`${url}/answer`, { decisionId, choice: "agree" }, 400), /quote/);
+  await ctx.agent(`${url}/answer`, { decisionId, choice: "agree", quote: "yes go" });
+  assert.equal(run.status, "running");
+  assert.equal(run.decisions[0].via, "chat");
+  await ctx.lead(`${url}/dispute`, { decisionId });
+  assert.equal(run.status, "agreeing");
+  assert.equal(run.decisions[0].status, "open");
 });
 
-test("sleepWhenDone waits while team work is active and triggers once after idle confirmation", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-sleep-guard",
-    title: "Active work",
-    goal: "Finish before sleep",
-    status: "running",
-    paused: false,
-  });
-
-  let sleepCalls = 0;
-  let externalBusy = "1 T3 thread still active";
-  const opts = {
-    checkExternalBusy: async () => externalBusy,
-    triggerSleep: async () => {
-      sleepCalls += 1;
-    },
-  };
-
-  e.setSleepWhenDone({ armed: true, intervalMs: 60_000, ...opts });
-  await e.checkSleepWhenDone(opts);
-  assert.equal(sleepCalls, 0);
-  assert.match(e.getSleepWhenDone().busyReason, /Studio run/);
-
-  e.settleRun(r.id, { settled: true });
-  await e.checkSleepWhenDone(opts);
-  assert.equal(sleepCalls, 0);
-  assert.equal(e.getSleepWhenDone().busyReason, "1 T3 thread still active");
-
-  externalBusy = null;
-  await e.checkSleepWhenDone(opts);
-  assert.equal(sleepCalls, 0, "Should require 2 consecutive quiet checks before sleeping");
-  await e.checkSleepWhenDone(opts);
-  assert.equal(sleepCalls, 1);
-  assert.equal(e.getSleepWhenDone().armed, false);
-  assert.equal(e.getSleepWhenDone().status, "triggered");
+test("messages from the lead close the loop", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  const { id } = await ctx.lead(`${url}/tell`, { text: "Prefer oaks" });
+  assert.match((await ctx.agent(`${url}/task`, { title: "Plant", doneWhen: "planted" })).unread, /1 new/);
+  const wake = run.outbox.find((i) => i.kind === "wake" && i.state === "pending");
+  assert.match(wake.args.message, /Prefer oaks/);
+  const next = await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  assert.equal(next.messages[0].text, "Prefer oaks");
+  assert.equal(wake.state, "cancelled", "no wake once the builder has read it");
+  assert.equal(run.messages.at(-1).status, "seen");
+  await ctx.agent(`${url}/report`, { text: "Switched to oaks.", replyTo: id });
+  assert.equal(run.messages.at(-1).reply, "Switched to oaks.");
 });
 
-test("criteria riskReason and linkedRiskIds persist via linkDesignThread and updateCriteria", async (t) => {
-  const { engine: e, options } = setup(t);
-  const r = e.createDemoRun();
-  e.linkDesignThread(r.id, {
-    tier: "goal",
-    title: "Belt survival under ±25%",
-    rule: "Planted belts should protect leeward trees.",
-    check: "All ±25% perturbations pass.",
-    status: "risk",
-    riskReason: "Belt survival failed in 94 of 98 ±25% perturbations.",
-    linkedRiskIds: [r.risks[0].id],
-  });
-  const saved = new StudioEngine(options).getRun(r.id);
-  const c = saved.traceability.find((x) => x.title === "Belt survival under ±25%");
-  assert.equal(c.status, "risk");
-  assert.equal(c.riskReason, "Belt survival failed in 94 of 98 ±25% perturbations.");
-  assert.deepEqual(c.linkedRiskIds, [r.risks[0].id]);
+test("pause stops the threads and resume starts a fresh critic", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run);
+  const claim = await ctx.agent("/api/outbox/claim", {});
+  const launch = claim.items.find((i) => i.tool === "t3_thread_launch");
+  await ctx.agent(`${url}/outbox-done`, { itemId: launch.itemId, ok: true, threadId: "critic-t" });
+  assert.equal(sub.criticThreadId, "critic-t");
+  const old = sub.token;
+  await ctx.agent(`${url}/pause`, { reason: "PC needed" });
+  const stops = run.outbox.filter((i) => i.kind === "interrupt").map((i) => i.threadId);
+  assert.deepEqual(stops.sort(), ["builder-1", "critic-t"]);
+  assert.equal((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).state, "paused");
+  await ctx.lead(`${url}/resume`, {});
+  assert.notEqual(sub.token, old);
+  assert.equal(run.status, "running");
 });
 
-test("spawnRiskSession creates and persists dedicated solving session for risks and criteria", async (t) => {
-  const { engine: e, options } = setup(t);
-  const r = e.createDemoRun();
-  const risk = r.risks[0];
-
-  const first = await e.spawnRiskSession(r.id, { riskId: risk.id });
-  assert.equal(first.existing, false);
-  assert.ok(first.thread.threadId);
-  assert.match(first.thread.topic, /Solve risk/);
-
-  const saved = new StudioEngine(options).getRun(r.id);
-  assert.equal(saved.risks[0].solvingThread.threadId, first.thread.threadId);
-
-  // If a link is present, repeat call reuses the existing session without spawning a duplicate
-  r.risks[0].solvingThread.link = "[Solve](t3-thread://v2/env/t-solve-1)";
-  const second = await e.spawnRiskSession(r.id, { riskId: risk.id });
-  assert.equal(second.existing, true);
-  assert.equal(second.thread.link, "[Solve](t3-thread://v2/env/t-solve-1)");
+test("outbox items are leased, retried and reported when they fail", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  const first = await ctx.agent("/api/outbox/claim", {});
+  assert.ok(first.items.length);
+  assert.equal((await ctx.agent("/api/outbox/claim", {})).items.length, 0, "claimed items are not handed out twice");
+  const item = run.outbox.find((i) => i.kind === "launch_critic");
+  item.claimUntil = new Date(0).toISOString();
+  assert.equal((await ctx.agent("/api/outbox/claim", {})).items.length, 1, "a lost claim comes back");
+  for (let i = 0; i < 3; i++) await ctx.agent(`${url}/outbox-done`, { itemId: item.id, ok: false, error: "no such project" });
+  assert.equal(item.state, "failed");
+  assert.equal((await ctx.lead(url)).headline.title, "Studio could not reach T3 Code");
+  await ctx.lead(`${url}/retry`, { itemId: item.id });
+  assert.equal(item.state, "pending");
 });
 
-test("getUserActionState surfaces clear user-expected status when team stops for human input", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.createDemoRun();
-  assert.equal(e.getUserActionState(r).required, false);
-
-  // 1. Waiting at human review gate
-  await e.freezeForReview(r.id, { reason: "Ready for Albert playtest." });
-  const gateState = e.getUserActionState(r);
-  assert.equal(gateState.required, true);
-  assert.equal(gateState.kind, "gate_review");
-  assert.match(gateState.headline, /Team stopped/i);
-  assert.equal(gateState.ctaTarget, "gate");
-
-  // 2. Paused with an at-risk criterion needing user decision
-  r.status = "paused";
-  r.paused = true;
-  r.stopReason = null;
-  r.pausedReason = "Waiting for user decision on windbreak shade.";
-  e.linkDesignThread(r.id, {
-    tier: "goal",
-    title: "Windbreak protection",
-    rule: "Belt helps leeward trees.",
-    check: "Survival improves.",
-    status: "risk",
-    riskReason: "Belt shade outweighs shelter; needs design decision.",
-  });
-  const riskState = e.getUserActionState(r);
-  assert.equal(riskState.required, true);
-  assert.equal(riskState.kind, "risk_decision");
-  assert.match(riskState.detail, /Belt shade outweighs shelter/);
+test("a broken bridge falls back without losing the item", async (t) => {
+  const bridge = { T3_ACP_MCP_CALL: "x", T3_ACP_MCP_NODE: "x", T3_ACP_MCP_ENDPOINT: "x", T3_ACP_MCP_AUTHORIZATION: "x" };
+  let calls = 0;
+  const ctx = await setup(t, { env: bridge, options: { call: async () => { calls++; throw new Error("expired"); } } });
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls, 1);
+  const next = await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  assert.equal(next.state, "start_critic", "the builder is given the launch when nothing else can do it");
+  await ctx.agent(`${url}/outbox-done`, { itemId: next.itemId, ok: true, threadId: "c" });
+  await judge(ctx, url, run);
+  assert.equal(run.outcomes[0].proof.weak, true, "and the proof says so");
 });
 
-test("remote hosts require STUDIO_ACCESS_TOKEN and accept magic link or bearer auth", async (t) => {
-  const { options } = setup(t);
-  const { server } = createServer({
-    runsDir: options.runsDir,
-    configPath: "config/workspace.json",
-    accessToken: "super-secret-phone-token",
-    allowedHosts: ["*.trycloudflare.com"],
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  const remoteHost = "demo-studio.trycloudflare.com";
+test("silence gets one nudge, then the lead is told", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const builder = run.members[0];
+  const longAgo = new Date(Date.now() - 3 * 3600_000).toISOString();
+  await ctx.agent(`${url}/next`, { threadId: "builder-1", expectMinutes: 60 });
+  builder.lastSeenAt = longAgo;
+  await ctx.studio.tick();
+  assert.ok(!builder.nudgedAt, "announced quiet work is left alone");
+  delete builder.quietUntil;
+  await ctx.studio.tick();
+  await ctx.studio.tick();
+  assert.equal(run.outbox.filter((i) => i.kind === "wake" && i.state === "pending").length, 1);
+  builder.nudgedAt = longAgo;
+  assert.equal((await ctx.lead(url)).headline.title, "The builder has gone quiet");
+  await ctx.lead(`${url}/replace-builder`, {});
+  await ctx.agent(`${url}/next`, { threadId: "builder-2", model: "gpt" });
+  assert.equal(ctx.studio.builder(run).threadId, "builder-2");
+});
 
-  const req = (reqPath, headers = {}) =>
+test("solo runs ask the lead to judge", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx, { team: "solo", outcomes: [outcomes[0]] });
+  await submit(ctx, url, run);
+  const ask = run.decisions.at(-1);
+  assert.equal(ask.kind, "judge");
+  await ctx.lead(`${url}/answer`, { decisionId: ask.id, choice: "met" });
+  assert.equal(run.outcomes[0].proof.by, "lead");
+  assert.equal(run.decisions.at(-1).kind, "ready");
+});
+
+test("replies stay small on a long run", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  for (let i = 0; i < 200; i++) ctx.studio.report(run.id, { text: `Report ${i} ${"x".repeat(300)}` });
+  for (let i = 0; i < 12; i++) await ctx.agent(`${url}/task`, { title: `Task ${i}`, doneWhen: "it is done" });
+  assert.ok((await ctx.agent(`${url}/report`, { text: "Short" })).bytes < 200);
+  assert.ok((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).bytes < 2500);
+  assert.ok((await ctx.agent(`${url}/brief`)).bytes < 5000);
+  assert.ok(JSON.stringify(TOOLS).length < 9500);
+});
+
+test("only this machine is local, whatever the Host header says", async (t) => {
+  const env = { STUDIO_ACCESS_TOKEN: "correct-horse", STUDIO_ALLOWED_HOSTS: "studio.example.com" };
+  const ctx = await setup(t, { env });
+  const { port } = ctx.server.address();
+  const ask = (headers, method = "GET", route = "/api/runs", body) =>
     new Promise((resolve, reject) => {
-      const r = http.request(
-        { hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers },
-        (res) => {
-          let body = "";
-          res.setEncoding("utf8");
-          res.on("data", (c) => (body += c));
-          res.on("end", () =>
-            resolve({ status: res.statusCode, headers: res.headers, body }),
-          );
-        },
-      );
-      r.on("error", reject);
-      r.end();
+      const req = http.request({ host: "127.0.0.1", port, method, path: route, headers: { "Content-Type": "application/json", ...headers } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end(body);
     });
-
-  // 1. Unauthenticated API call on allowed remote host returns 401
-  const unauthApi = await req("/api/runs", { host: remoteHost });
-  assert.equal(unauthApi.status, 401);
-
-  // 2. Unauthenticated HTML request returns 401 login page
-  const unauthHtml = await req("/", { host: remoteHost });
-  assert.equal(unauthHtml.status, 401);
-  assert.match(unauthHtml.body, /Sign in/);
-
-  // 3. Disallowed remote host returns 403
-  const badHost = await req("/api/runs", { host: "evil.example.org" });
-  assert.equal(badHost.status, 403);
-
-  // 4. Magic link sets HttpOnly session cookie and redirects to /
-  const magic = await req("/?token=super-secret-phone-token", {
-    host: remoteHost,
-  });
-  assert.equal(magic.status, 302);
-  const cookie = magic.headers["set-cookie"]?.[0];
-  assert.ok(cookie && cookie.includes("studio_session="));
-
-  // 5. Session cookie unlocks API on remote host
-  const authedApi = await req("/api/runs", {
-    host: remoteHost,
-    cookie: cookie.split(";")[0],
-  });
-  assert.equal(authedApi.status, 200);
-
-  // 6. Bearer token also unlocks API on remote host
-  const bearerApi = await req("/api/runs", {
-    host: remoteHost,
-    authorization: "Bearer super-secret-phone-token",
-  });
-  assert.equal(bearerApi.status, 200);
-
-  await new Promise((resolve) => server.close(resolve));
+  assert.equal(await ask({ Host: `localhost:${port}` }), 200);
+  assert.equal(await ask({ Host: `localhost:${port}`, "X-Forwarded-For": "10.0.0.9" }), 403, "a proxied visitor is not local");
+  assert.equal(await ask({ Host: "studio.example.com" }), 401);
+  assert.equal(await ask({ Host: "studio.example.com", Authorization: "Bearer correct-horse" }), 200);
+  assert.equal(await ask({ Host: "evil.example.com", Authorization: "Bearer correct-horse" }), 403);
+  assert.equal(await ask({ Host: `localhost:${port}`, Origin: "https://evil.example.com" }, "POST", "/api/runs", "{}"), 403);
+  // The socket decides: pretend a LAN peer sent a spoofed Host.
+  const spoof = ctx.server.listeners("request")[0];
+  const res = { headers: {}, setHeader() {}, writeHead(s) { this.status = s; }, end() {} };
+  await spoof({ method: "GET", url: "/api/runs", headers: { host: `localhost:${port}` }, socket: { remoteAddress: "192.168.0.50" } }, res);
+  assert.equal(res.status, 403);
+  let last;
+  for (let i = 0; i < 12; i++) last = await ask({ Host: "studio.example.com" }, "POST", "/api/auth/login", '{"token":"guess"}');
+  assert.equal(last, 429);
 });
 
-test("orchestration guards enforce rubric separation, deduplication, falsifiers, and phase gating", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-orchestration-guards",
-    title: "Orchestration guardrails",
-    goal: "Prove autonomous genesis and canopy turnover before UI polish",
-    status: "running",
-    paused: false,
-    boundScheduleIds: ["sched-coach-5m"],
-    teamMembers: [
-      { id: "director", role: "director", label: "Director", threadId: "t-dir", scheduleIds: ["sched-coach-5m"], status: "active" },
-      { id: "worker", role: "worker", label: "Worker", threadId: "t-w", status: "active" },
-    ],
-    traceability: [
-      {
-        id: "g1",
-        tier: "goal",
-        phase: "core",
-        title: "Reliable genesis across seeds",
-        rule: "Forest colonizes and thickens over time",
-        check: "",
-        falsifier: "",
-        status: "testing",
-      },
-      {
-        id: "g1-dup",
-        tier: "goal",
-        phase: "core",
-        title: "Reliable genesis across seeds",
-        rule: "Duplicate row",
-        check: "",
-        status: "testing",
-      },
-    ],
-    backlog: [
-      {
-        id: "t-ui",
-        title: "Polish sapling move rings",
-        bucket: "active",
-        phase: "interface",
-        acceptanceCriteria: ["Ring renders cleanly"],
-      },
-    ],
-  });
-
-  // 1. validateTeamAlignment catches duplicates, missing falsifier/check, and premature interface work
-  const align1 = e.validateTeamAlignment(r);
-  assert.ok(align1.issues.some((i) => i.code === "duplicate_criteria"));
-  assert.ok(align1.issues.some((i) => i.code === "goal_criteria_missing_falsifier"));
-  assert.ok(align1.issues.some((i) => i.code === "premature_interface_work"));
-
-  // 2. Worker cannot author or modify Studio criteria when separateRubricAuthorship is enabled
-  await assert.rejects(
-    () =>
-      e.updateCriteria(r.id, {
-        criteria: [{ tier: "goal", title: "Easy proxy", check: "1 tree alive", status: "proven" }],
-        updatedBy: "worker",
-      }),
-    /Rubric authorship separation/i,
-  );
-
-  // 3. linkDesignThread with a different threadId merges by (tier, title) instead of duplicating
-  e.linkDesignThread(r.id, {
-    threadId: "think-genesis-1",
-    tier: "goal",
-    phase: "core",
-    title: "Reliable genesis across seeds",
-    rule: "Sparse founders colonize and turn over canopy across 200 years",
-    check: "Track Year 1->20->80->200->260 trajectory across 10 seeds",
-    falsifier: "Year-1 mass dump or zero canopy turnover (newgaps=0)",
-    status: "testing",
-    updatedBy: "director",
-    acknowledgeByDirector: true,
-  });
-  assert.equal(r.traceability.length, 1);
-  assert.equal(
-    r.traceability[0].falsifier,
-    "Year-1 mass dump or zero canopy turnover (newgaps=0)",
-  );
-
-  // 4. Moving the active task to core phase clears premature_interface_work, duplicates, and missing falsifier
-  e.updateBacklogItem(r.id, {
-    id: "t-ui",
-    title: "Fix genesis colonization and canopy turnover",
-    bucket: "active",
-    phase: "core",
-    acceptanceCriteria: ["newgaps > 0 and multi-age canopy"],
-  });
-  const align2 = e.validateTeamAlignment(r);
-  assert.ok(!align2.issues.some((i) => i.code === "duplicate_criteria"));
-  assert.ok(!align2.issues.some((i) => i.code === "goal_criteria_missing_falsifier"));
-  assert.ok(!align2.issues.some((i) => i.code === "premature_interface_work"));
+test("evidence pages cannot act as the dashboard", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const page = ctx.evidence("report.html", "<script>fetch('/api/runs')</script>");
+  await ctx.agent(`${url}/submit`, { commit: ctx.commit(), summary: "An HTML report.", knownGaps: "none known", claims: [{ outcomeId: "core", artifacts: [{ path: page }] }] });
+  const sub = await settled(run);
+  const res = await fetch(`${ctx.base}${url}/evidence/${sub.artifacts[0].file}`);
+  assert.match(res.headers.get("content-security-policy"), /^sandbox allow-scripts; default-src 'none'/);
+  await res.text();
+  assert.equal((await fetch(`${ctx.base}${url}/evidence/${encodeURIComponent("../run.json")}`)).status, 404);
+  assert.equal((await fetch(`${ctx.base}/..%2fpackage.json`)).status, 404);
 });
 
-test("hard stage gates, WIP=1 limit, and proof-evidence locks prevent premature polish and unverified stamps", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-stage-hard-gates",
-    title: "Stage-gated forest prototype",
-    goal: "Prove a real multi-layered forest emerges before UI polish",
-    templateId: "focused-team",
-    status: "running",
-    paused: false,
-    traceability: [
-      {
-        id: "g-core",
-        tier: "goal",
-        phase: "core",
-        title: "Real multi-layered canopy emerges",
-        rule: "Trees grow above 18 m with pyramid edges and living turnover",
-        check: "Overhead captures at Year 80, 200, 400",
-        falsifier: "90%+ trees stunted below 8 m or spiderweb dirt roads",
-        status: "testing",
-      },
-      {
-        id: "g-rel",
-        tier: "goal",
-        phase: "reliability",
-        title: "Holds across 10 unseen seeds",
-        rule: "Core structure holds across ordinary seeds and ±25% shifts",
-        check: "10-seed sweep with trajectory checks",
-        falsifier: "Collapses to scrub or monoculture on ≥3/10 seeds",
-        status: "open",
-      },
-    ],
-    backlog: [
-      {
-        id: "t-core-1",
-        title: "Build minimal first-principles forest core",
-        bucket: "active",
-        phase: "core",
-        acceptanceCriteria: ["Overhead Year 80/200/400 renders real stands"],
-      },
-    ],
-  });
-
-  // 1. Stage 2/3 tasks are hard-blocked from activating while Stage 1 Core is unproven
-  assert.throws(
-    () =>
-      e.updateBacklogItem(r.id, {
-        title: "Polish two-click sapling transplant UI",
-        bucket: "active",
-        phase: "polish",
-      }),
-    /Stage gate blocked/i,
-  );
-  assert.throws(
-    () =>
-      e.updateBacklogItem(r.id, {
-        title: "Run 10-seed perturbation sweep",
-        bucket: "active",
-        phase: "reliability",
-      }),
-    /Stage gate blocked/i,
-  );
-
-  // 2. WIP = 1 blocks activating a second concurrent Stage 1 task
-  assert.throws(
-    () =>
-      e.updateBacklogItem(r.id, {
-        title: "Second simultaneous core experiment",
-        bucket: "active",
-        phase: "core",
-      }),
-    /WIP focus limit/i,
-  );
-
-  // 3. Builder/Worker cannot modify criteria via linkDesignThread either
-  assert.throws(
-    () =>
-      e.linkDesignThread(r.id, {
-        tier: "goal",
-        phase: "core",
-        title: "Real multi-layered canopy emerges",
-        rule: "Weakened rule",
-        check: "1 tree alive",
-        status: "proven",
-        updatedBy: "builder",
-      }),
-    /Rubric authorship separation/i,
-  );
-
-  // 4. Cannot mark a goal criterion proven without concrete observed evidence
-  await assert.rejects(
-    () =>
-      e.updateCriteria(r.id, {
-        criteria: [
-          {
-            id: "g-core",
-            tier: "goal",
-            phase: "core",
-            title: "Real multi-layered canopy emerges",
-            status: "proven",
-          },
-        ],
-        updatedBy: "critic",
-      }),
-    /Proof gate blocked/i,
-  );
-
-  // 5. Proving Stage 1 Core with concrete evidence unlocks Stage 2 Reliability
-  await e.updateCriteria(r.id, {
-    criteria: [
-      {
-        id: "g-core",
-        tier: "goal",
-        phase: "core",
-        title: "Real multi-layered canopy emerges",
-        status: "proven",
-        evidence: "Overhead Year 80->200->400 shows 38% canopy >18 m, pyramid edges, 48% open meadow.",
-        artifacts: [{ path: "captures/y400.png", label: "Year 400 Overhead", kind: "image" }],
-      },
-    ],
-    updatedBy: "critic",
-    acknowledgeByDirector: true,
-  });
-
-  const prog = e.getStageProgress(r);
-  assert.equal(prog.currentStage, "reliability");
-  assert.equal(prog.stages.find((s) => s.id === "reliability").unlocked, true);
-  assert.equal(prog.stages.find((s) => s.id === "polish").unlocked, false);
-
-  // Move Stage 1 task to done, then activating Stage 2 succeeds!
-  e.updateBacklogItem(r.id, { id: "t-core-1", title: "Build minimal first-principles forest core", bucket: "done" });
-  e.updateBacklogItem(r.id, {
-    title: "Run 10-seed perturbation sweep",
-    bucket: "active",
-    phase: "reliability",
-    acceptanceCriteria: ["8/10 unseen seeds keep real canopy & open meadows"],
-  });
-  assert.equal(r.backlog.filter((b) => b.bucket === "active").length, 1);
-  assert.equal(r.backlog.find((b) => b.bucket === "active").phase, "reliability");
+test("older runs load as untouched records", async (t) => {
+  const legacy = { id: "old-run", title: "Old", goal: "g", traceability: [{ id: "c1", title: "Works", tier: "goal", status: "proven", evidence: "trust me" }], backlog: [{ id: "b", title: "T", bucket: "active" }], updatedAt: "2026-12-01T00:00:00Z" };
+  const ctx = await setup(t, { legacy });
+  const before = fs.readFileSync(path.join(ctx.runsDir, "old.json"), "utf8");
+  const view = await ctx.lead("/api/runs/old-run");
+  assert.equal(view.outcomes[0].status, "claimed", "self-marked work is not shown as proof");
+  await refused(ctx.agent("/api/runs/old-run/report", { text: "x" }, 409), /read-only/);
+  assert.equal(fs.readFileSync(path.join(ctx.runsDir, "old.json"), "utf8"), before);
+  await ctx.lead("/api/runs/old-run/delete", {});
+  assert.equal(fs.readdirSync(path.join(ctx.runsDir, "archive")).length, 1);
 });
 
-test("Anti-Goodhart Critic gate downgrades fake PASS and Pivot Circuit Breaker stops patching", async (t) => {
-  const { engine: e } = setup(t);
-  const r = e.importLiveRun({
-    id: "live-critic-pivot",
-    title: "Critic & Pivot guardrails",
-    goal: "Never pass uninspected proxy metrics or patch a rotten foundation forever",
-    templateId: "focused-team",
-    status: "running",
-    paused: false,
-    traceability: [
-      {
-        id: "g1",
-        tier: "goal",
-        phase: "core",
-        title: "Believable living forest",
-        rule: "Multi-layered woodland emerges",
-        check: "Overhead captures + trajectory",
-        falsifier: "Stunted scrub under 8 m",
-        status: "testing",
-      },
-    ],
-    backlog: [
-      { id: "t1", title: "Patch old woodland constants", bucket: "active", phase: "core", acceptanceCriteria: ["Check"] },
-      { id: "t2", title: "Follow-up tweak", bucket: "next", phase: "core", acceptanceCriteria: ["Check"] },
-    ],
-  });
-
-  // 1. Critic tries to PASS without inspecting whole artifact -> auto-downgraded to REVISE, patch count = 1
-  const v1 = await e.recordCriticVerdict(r.id, {
-    verdict: "PASS",
-    wholeArtifactInspected: false,
-    trajectoryVerified: true,
-    proxyGamingDetected: false,
-    foundationViable: true,
-    findings: ["Summary bench score was 10/10"],
-  });
-  assert.equal(v1.review.verdict, "REVISE");
-  assert.equal(v1.review.downgraded, true);
-  assert.equal(v1.pivotTriggered, false);
-  assert.equal(v1.patchesWithoutCoreProgress, 1);
-
-  // 2. Second non-progress cycle hits maxPatchesWithoutCoreProgress (2) -> auto-pauses with pivot_required!
-  const v2 = await e.recordCriticVerdict(r.id, {
-    verdict: "REVISE",
-    wholeArtifactInspected: true,
-    trajectoryVerified: true,
-    proxyGamingDetected: false,
-    foundationViable: true,
-    findings: ["Overhead capture still shows 94% trees under 8 m"],
-    targetedFix: "Consider rethinking grazer & wind model from scratch",
-  });
-  assert.equal(v2.pivotTriggered, true);
-  assert.equal(r.paused, true);
-  assert.equal(r.stopReason.kind, "pivot_required");
-  assert.equal(e.getUserActionState(r).kind, "pivot_required");
-
-  // 3. Human triggers clean Foundation Pivot -> archives old tasks, resets counter, opens Stage 1 Core task
-  const piv = await e.pivotApproach(r.id, {
-    lessonsLearned: "491-constant legacy model locked into scrub",
-    freshHypothesis: "Minimal 5-rule energy/light/wind/grazer forest core",
-    resetTaskTitle: "Prototype clean 5-rule forest core on 1 favorable valley",
-    resume: true,
-  });
-  assert.equal(piv.pivot.archivedTasks.length, 2);
-  assert.equal(r.counters.patchesWithoutCoreProgress, 0);
-  assert.equal(r.paused, false);
-  assert.equal(r.backlog.filter((b) => b.bucket === "active").length, 1);
-  assert.match(r.backlog.find((b) => b.bucket === "active").title, /Prototype clean 5-rule/);
-
-  // 4. generateTeamBrief produces stage-locked Builder & Critic briefs with falsifier & zero-polling rules
-  const brief = e.generateTeamBrief(r.id);
-  assert.equal(brief.currentStage, "core");
-  assert.match(brief.builderBrief, /Stunted scrub under 8 m/);
-  assert.match(brief.builderBrief, /ZERO polling/i);
-  assert.match(brief.criticBrief, /studio_critic_verdict/);
-  assert.match(brief.criticBrief, /PIVOT_RESET/);
+test("a restart picks up a check that was running", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  run.submissions[0].status = "checking";
+  ctx.studio.save(run);
+  const again = new Studio({ config: ctx.studio.config, recipes: ctx.studio.recipes, runsDir: ctx.runsDir, env: {}, timers: false });
+  const sub = await settled(again.get(run.id));
+  assert.equal(sub.status, "review");
+  await new Promise((r) => setTimeout(r, 50));
 });
 
-test("artifact viewer endpoint serves workspace artifacts and blocks path traversal", async (t) => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-art-repo-"));
-  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-art-runs-"));
-  t.after(() => {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-    fs.rmSync(runsDir, { recursive: true, force: true });
-  });
-  fs.mkdirSync(path.join(repoDir, "captures"), { recursive: true });
-  fs.writeFileSync(path.join(repoDir, "captures", "y400.txt"), "Year 400 canopy 42%", "utf8");
-  const cfgPath = path.join(runsDir, "cfg.json");
-  fs.writeFileSync(
-    cfgPath,
-    JSON.stringify({ ...loadWorkspaceConfig("config/workspace.json"), repoPath: repoDir }),
-    "utf8",
-  );
-
-  const { server, engine } = createServer({ runsDir, configPath: cfgPath });
-  const r = engine.createDemoRun("focused-team");
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const base = "http://127.0.0.1:" + server.address().port;
-
-  const okRes = await fetch(
-    `${base}/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent("captures/y400.txt")}`,
-  );
-  assert.equal(okRes.status, 200);
-  assert.equal(await okRes.text(), "Year 400 canopy 42%");
-
-  const escapeRes = await fetch(
-    `${base}/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent("../../../../Windows/System32/drivers/etc/hosts")}`,
-  );
-  assert.equal(escapeRes.status, 404);
-
-  const briefRes = await fetch(`${base}/api/runs/${encodeURIComponent(r.id)}/brief`);
-  assert.equal(briefRes.status, 200);
-  const briefData = await briefRes.json();
-  assert.equal(briefData.templateId, "focused-team");
-
-  await new Promise((resolve) => server.close(resolve));
+test("the PC sleeps only after the team has been quiet for a while", async (t) => {
+  const ctx = await setup(t);
+  const { run } = await agreed(ctx);
+  let slept = 0;
+  const later = async () => { delete ctx.studio.sleep.checkedAt; await ctx.studio.sleepCheck(() => slept++); };
+  await ctx.lead("/api/sleep", { armed: true });
+  for (let i = 0; i < 8; i++) await later();
+  assert.equal(slept, 0);
+  ctx.studio.pause(run.id, {}, "human");
+  for (let i = 0; i < 8; i++) await later();
+  assert.equal(slept, 1);
+});
 });
