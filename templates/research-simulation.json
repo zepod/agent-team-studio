@@ -15,5 +15,23 @@
       "check": "Trajectories for 20 held-out seeds beside the unchanged control",
       "falsifier": "Runs only look stable because growth stopped, or because an average hides extremes"
     }
+  ],
+  "criteria": [
+    {
+      "name": "Believable",
+      "question": "Would an expert in the field accept it?"
+    },
+    {
+      "name": "Grounded",
+      "question": "Does every number trace to a reference, or say it is taste or tuned?"
+    },
+    {
+      "name": "Holds up",
+      "question": "Does it hold on held-out seeds?"
+    },
+    {
+      "name": "Earns its place",
+      "question": "Does removing each rule change the result?"
+    }
   ]
 }

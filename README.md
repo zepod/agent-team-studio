@@ -17,6 +17,11 @@ Needs Node.js 20 or later and Git. There is nothing to install.
 
 Copy `config/workspace.json` to `config/workspace.local.json` and set your project folder, models and check command. Then connect your agents: see [Connecting agents](docs/integrations.md).
 
+## Two modes
+
+- **Work**, for goals where you know what done looks like. You agree outcomes, one builder makes them true, and a critic checks the proof. The rest of this page describes it.
+- **Lab**, for goals where you don't know the right answer yet. You explore with one researcher in chat. Studio keeps the notebook of focus, criteria, references, rules, findings and your decisions. It runs the lab check itself, trusts it only once it sorts a lineup of good and bad examples correctly, and keeps a held-out set the researcher never sees. It also shows you variants blind and brings in reviewers from other model families at milestones. See [Lab mode](docs/lab.md).
+
 ## How a goal runs
 
 1. **Agree.** The builder proposes one to six outcomes. Each has a check and a falsifier: what would show it only looks done. You agree, and they lock.

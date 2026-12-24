@@ -23,6 +23,8 @@ Then tell an agent: *"Use Agent Team Studio for this."* It calls `studio_start` 
 | --- | --- |
 | Builder | `studio_start`, `studio_next`, `studio_outcomes`, `studio_task`, `studio_submit`, `studio_report`, `studio_ask`, `studio_relay`, `studio_risk`, `studio_pause` |
 | Critic | `studio_packet`, `studio_verdict` |
+| Lab researcher | `studio_next`, `studio_note`, `studio_checkpoint`, `studio_compare`, `studio_milestone`, plus the builder's `studio_ask`, `studio_relay`, `studio_report`, `studio_risk`, `studio_task` and `studio_pause` ([Lab mode](lab.md)) |
+| Lab reviewer | `studio_packet`, `studio_review` |
 | Anyone | `studio_status` |
 | Dispatcher | `studio_outbox` |
 | Draft thread | `studio_draft` |
@@ -54,7 +56,7 @@ Studio keeps an outbox of T3 calls it needs, such as starting a critic, waking t
 
 1. **Directly**, when T3 Code started Studio and passed its bridge variables. These expire with the turn that created them.
 2. **Through a webhook.** Set `STUDIO_WEBHOOK_URL` to a T3 scheduled task with a webhook trigger. Its prompt is below.
-3. **Through the builder.** Otherwise `studio_next` hands the builder the exact critic launch, and that proof is marked weaker.
+3. **Through the builder.** Otherwise `studio_next` hands the builder the exact critic launch (or, in a lab, the reviewer launch), and that proof or review is marked weaker.
 
 Items are leased, confirmed and retried. If one keeps failing, the dashboard says so and offers another try.
 

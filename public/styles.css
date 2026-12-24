@@ -207,6 +207,54 @@ dialog.zoom { width: auto; max-width: 96vw; padding: 12px; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; max-width: min(560px, calc(100vw - 32px)); padding: 12px 18px; background: #26303b; border: 1px solid var(--edge); border-radius: 9px; }
 #toast.bad { border-color: var(--red); }
 
+/* Lab mode */
+dialog form:has([name="mode"][value="lab"]:checked) .work-only, dialog form:not(:has([name="mode"][value="lab"]:checked)) .lab-only { display: none; }
+.lab-only small { display: block; margin-top: 4px; }
+#lab:not(:empty) { display: grid; gap: 22px; }
+.focus { display: grid; gap: 10px; padding: 16px 18px; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--mint); border-radius: 9px; }
+.focus h2 { font-size: 19px; }
+.criteria { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; }
+.criteria li { padding: 6px 11px; background: var(--raised); border-radius: 7px; font-size: 13.5px; color: var(--soft); max-width: 100%; }
+.criteria b { color: var(--text); font-weight: 600; }
+.lab-block { display: grid; gap: 10px; align-content: start; }
+.lab-block > summary { display: flex; align-items: baseline; gap: 12px; list-style: none; }
+.lab-block > summary::-webkit-details-marker { display: none; }
+.lab-block > summary h2 { color: var(--text); }
+details.lab-block[open] > summary { margin-bottom: 6px; }
+details.lab-block h3 { margin-top: 8px; }
+.lab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px; }
+.items { list-style: none; display: grid; gap: 9px; font-size: 14px; color: var(--soft); }
+.items li { display: block; }
+.items li > small { margin-top: 2px; }
+.items b { color: var(--text); font-weight: 600; }
+.items small { display: block; line-height: 1.4; }
+.items .quiet { justify-self: start; }
+.promise { display: flex !important; align-items: flex-start; gap: 10px; }
+.promise .icon { margin-top: 1px; color: var(--muted); }
+.promise.is-held .icon { color: var(--mint); }
+.promise.is-broken .icon { color: var(--red); }
+.promise.is-broken b { color: var(--red); }
+.check { display: grid; gap: 10px; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; }
+.check.trusted { border-left: 3px solid var(--mint); }
+.check.untrusted { border-left: 3px solid var(--amber); }
+.numbers { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 14px; color: var(--soft); }
+.numbers b { font-size: 18px; color: var(--text); font-variant-numeric: tabular-nums; margin-right: 3px; }
+.worse { color: var(--red); font-size: 14px; }
+.better { color: var(--mint); font-size: 14px; }
+.lineup { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 10px; font-variant-numeric: tabular-nums; }
+.lineup th { text-align: left; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--line); padding: 5px 8px 5px 0; }
+.lineup td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); color: var(--soft); overflow-wrap: anywhere; }
+.lineup tr.wrong td { color: var(--amber); }
+.variants { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.variants h3 { font-size: 22px; color: var(--text); margin-bottom: 6px; }
+.variants .shots { grid-template-columns: 1fr; }
+.review { background: #2a251f; border-radius: 8px; padding: 10px 13px; display: grid; gap: 8px; }
+.review summary { color: var(--soft); }
+.findings { list-style: none; display: grid; gap: 10px; font-size: 14px; }
+.findings li { border-left: 2px solid var(--edge); padding-left: 10px; display: grid; gap: 3px; }
+.findings .sev-high { border-color: var(--red); }
+.findings .sev-medium { border-color: var(--amber); }
+
 @media (max-width: 1240px) {
   #layout { grid-template-columns: minmax(0, 1fr) 320px; }
   #goals { display: none; }
@@ -238,6 +286,8 @@ dialog.zoom { width: auto; max-width: 96vw; padding: 12px; }
   .news li { grid-template-columns: 1fr; gap: 0; }
   #digest > .quiet { margin-left: 0; }
   .map, .map.solo { grid-template-columns: 1fr; gap: 14px; }
+  .lab-grid { grid-template-columns: 1fr; }
+  .lineup { display: block; overflow-x: auto; }
   .map li { min-height: 0; }
   .map li + li::before { left: 24px; top: -15px; width: 0; height: 14px; border-top: 0; border-left: 2px solid var(--edge); }
   button, select, .menu summary { min-height: 44px; }

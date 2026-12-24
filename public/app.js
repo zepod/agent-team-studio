@@ -18,6 +18,9 @@ const icon = (name, label = "") =>
   `<svg class="icon ${name}" viewBox="0 0 20 20" ${label ? `role="img" aria-label="${esc(label)}"` : 'aria-hidden="true"'}>${ICONS[name]}</svg>`;
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const commit = (id) => (id ? `<code>${esc(id.slice(0, 7))}</code>` : "");
+const isLab = (run) => run?.mode === "lab";
+const role = (run) => (isLab(run) ? "researcher" : "builder");
+const Role = (run) => (isLab(run) ? "Researcher" : "Builder");
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 function ago(at) {
@@ -165,8 +168,9 @@ function renderTop() {
   const menu = [
     live && !run.settled && run.status !== "paused" && run.status !== "done" && item("pause", "Pause the team", "Stops the threads. Nothing is lost."),
     live && !run.settled && item("explore", "Explore an idea", "Opens a separate read-only thread."),
-    live && !run.settled && run.agreedAt && run.status !== "paused" && item("fresh", "Start a different approach", "Old proof stops counting. Commits stay."),
-    live && !run.settled && ["running", "agreeing"].includes(run.status) && item("replace", "Replace the builder", "For a thread that is stuck or lost."),
+    live && !run.settled && !isLab(run) && run.agreedAt && run.status !== "paused" && item("fresh", "Start a different approach", "Old proof stops counting. Commits stay."),
+    live && !run.settled && ["running", "agreeing"].includes(run.status) && item("replace", `Replace the ${role(run)}`, "For a thread that is stuck or lost."),
+    live && !run.settled && isLab(run) && run.status !== "done" && item("lab-close", "Close the lab", "Ends it. The notebook stays."),
     live && (run.settled ? item("reopen", "Reopen this goal") : item("settle", "Put this goal away", "Hides it from the list.")),
     run && (run.legacy || run.settled || ["paused", "done"].includes(run.status)) && item("delete", "Delete this goal", "Moves it to the archive folder.", "danger"),
     "<hr/>",
@@ -203,7 +207,7 @@ function renderStatus() {
     patch(
       $("#status"),
       `<h1>Give the team a goal</h1>
-       <p class="lead">You and the builder agree what counts as done. One agent builds. Studio runs the agreed check on every submission, and a critic from another model judges the evidence without hearing the builder's side. You are asked only when a decision is yours.</p>
+       <p class="lead">Work: you and the builder agree what counts as done, Studio runs the agreed check on every submission, and a critic from another model judges the evidence. Lab: when the answer is not known yet, you explore with a researcher, and Studio keeps the notebook, runs the lab check, hides a held-out set, shows you variants blind and brings in reviewers at milestones.</p>
        <p><button class="primary" data-do="new" data-key="empty-new">New goal</button></p>
        <p class="muted">Project: ${esc(config.workspace)}. You can also ask an agent in T3 Code to start one.</p>
        ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}`,
@@ -221,13 +225,13 @@ function renderStatus() {
      <div class="row">
        ${run.status === "paused" && !run.settled ? '<button class="primary" data-do="resume" data-key="resume">Resume</button>' : ""}
        ${failed.map((f) => `<button class="primary" data-do="retry" data-id="${esc(f.id)}" data-key="retry">Try again</button>`).slice(0, 1).join("")}
-       ${run.silent ? '<button class="primary" data-do="replace" data-key="replace-now">Replace the builder</button>' : ""}
+       ${run.silent ? `<button class="primary" data-do="replace" data-key="replace-now">Replace the ${role(run)}</button>` : ""}
        ${run.settled && !run.legacy ? '<button data-do="reopen" data-key="reopen">Reopen</button>' : ""}
      </div>
      ${!run.legacy && run.delivery.error ? `<p class="note">${esc(run.delivery.error)}. Threads are not being started or woken until that works again.</p>` : ""}
      ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}
-     ${noRoute ? `<div class="note"><p>Studio cannot open T3 threads by itself right now. Start one and paste this:</p><p><code>Use Agent Team Studio. You are the builder for run ${esc(run.id)}. Call studio_next first.</code></p></div>` : ""}
-     <details data-key="goal-text"><summary>The goal${run.checkCommand ? " and the agreed check" : ""}</summary><p class="prose">${esc(run.goal)}</p>${run.checkCommand ? `<p>Studio runs <code>${esc(run.checkCommand)}</code> on every submitted commit.</p>` : ""}${run.invariants?.length ? `<p>Always true:</p><ul>${run.invariants.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}</details>`,
+     ${noRoute ? `<div class="note"><p>Studio cannot open T3 threads by itself right now. Start one and paste this:</p><p><code>Use Agent Team Studio. You are the ${role(run)} for run ${esc(run.id)}. Call studio_next first.</code></p></div>` : ""}
+     ${isLab(run) ? `<details data-key="goal-text"><summary>The goal and the lab check</summary><p class="prose">${esc(run.goal)}</p><p>${run.lab.command ? `Studio runs <code>${esc(run.lab.command)}</code> on a clean copy of each checkpoint.` : "No lab check is agreed yet."}</p><p><a href="/api/runs/${encodeURIComponent(run.id)}/notebook" target="_blank" rel="noopener">Open the notebook</a> <span class="muted">Markdown. The researcher can read it too, without the held-out seeds.</span></p></details>` : `<details data-key="goal-text"><summary>The goal${run.checkCommand ? " and the agreed check" : ""}</summary><p class="prose">${esc(run.goal)}</p>${run.checkCommand ? `<p>Studio runs <code>${esc(run.checkCommand)}</code> on every submitted commit.</p>` : ""}${run.invariants?.length ? `<p>Always true:</p><ul>${run.invariants.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}</details>`}`,
   );
 }
 
@@ -256,6 +260,7 @@ function renderDecisions() {
   if (!run || run.legacy || run.settled || run.status === "paused") return patch($("#decisions"), "");
   const open = run.decisions.filter((d) => d.status === "open").sort((a, b) => b.blocking - a.blocking);
   const relayed = run.decisions.filter((d) => d.via === "chat" && d.status === "answered" && Date.now() - Date.parse(d.answeredAt) < 864e5);
+  const said = isLab(run) ? run.lab.record.filter((r) => r.by === "relayed" && r.status === "active" && !r.decisionId && Date.now() - Date.parse(r.at) < 3 * 864e5) : [];
   patch(
     $("#decisions"),
     open
@@ -266,25 +271,166 @@ function renderDecisions() {
         return `<article class="decision"><h2>${esc(d.title)}</h2>
           ${d.disputed ? '<p class="muted">You took back the relayed answer, so this is open again.</p>' : ""}
           ${d.detail ? `<p class="prose">${esc(d.detail)}</p>` : ""}
-          ${d.proposal ? proposal(d) : ""}
+          ${d.proposal ? (isLab(run) ? labProposal(d) : proposal(d)) : ""}
+          ${d.kind === "compare" ? compareBody(d) : ""}
+          ${d.kind === "milestone" ? milestoneBody(d) : ""}
           ${d.kind === "judge" && sub ? `${evidence(sub.artifacts)}<p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>` : ""}
           ${d.kind === "ready" && sub ? `<p>Accepting covers commit ${commit(sub.commit)}, with the evidence for every outcome below.</p>${evidence(shown)}` : ""}
           ${weak.length ? `<p>${plural(weak.length, "outcome")} rest${weak.length === 1 ? "s" : ""} on weaker proof. ${esc(weak[0].weakReason)}</p>` : ""}
           <div class="options">${d.options
             .map((o) => `<button data-do="answer" data-id="${esc(d.id)}" data-choice="${esc(o.id)}" data-needs="${o.needsText ? 1 : ""}" data-key="${esc(d.id + o.id)}" class="${o.id === d.recommended ? "recommended" : ""}"><span>${esc(o.label)}${o.id === d.recommended ? ' <em>Recommended</em>' : ""}</span><small>${esc(o.effect)}</small></button>`)
             .join("")}</div>
-          <label class="note-field">Add a note<textarea rows="2" data-draft="note-${esc(d.id)}" data-key="note-${esc(d.id)}" placeholder="${d.options.some((o) => o.needsText) ? "Needed if you want changes" : "Optional"}"></textarea></label>
+          <label class="note-field">Add a note<textarea rows="2" data-draft="note-${esc(d.id)}" data-key="note-${esc(d.id)}" placeholder="${d.kind === "compare" ? "Needed: what did you see?" : d.options.some((o) => o.needsText) ? "Needed if you want changes" : "Optional"}"></textarea></label>
           ${draftButton("note", d.id)}
           ${d.blocking ? "" : '<p class="muted">The team keeps working while this waits.</p>'}</article>`;
       })
       .join("") +
       relayed
         .map((d) => `<p class="relayed">An agent passed on your answer to "${esc(d.title)}": <b>${esc(d.options.find((o) => o.id === d.choice)?.label)}</b>. It quoted you: “${esc(d.quote)}” <button class="quiet" data-do="dispute" data-id="${esc(d.id)}" data-key="dispute-${esc(d.id)}">I did not say that</button></p>`)
+        .join("") +
+      said
+        .map((r) => `<p class="relayed">The researcher recorded a decision of yours: <b>${esc(r.topic)}: ${esc(r.decision)}</b>${r.promiseId ? ", and made it a promise the lab check tests" : ""}. It quoted you: “${esc(r.quote)}” <button class="quiet" data-do="dispute-record" data-id="${esc(r.id)}" data-key="dispute-${esc(r.id)}">I did not say that</button></p>`)
         .join(""),
   );
 }
 
-const NEWS = new Set(["agreed", "check_failed", "judged", "risk", "risk_resolved", "paused", "resumed", "builder_changed", "fresh_start", "explore", "answered", "submitted", "disputed", "accepted"]);
+// Lab mode
+
+function labProposal(d) {
+  if (d.kind === "criteria")
+    return `<ul class="criteria">${d.proposal.criteria.map((c) => `<li><b>${esc(c.name)}</b> ${esc(c.question)}</li>`).join("")}</ul>`;
+  if (d.kind === "checker")
+    return d.proposal.command
+      ? `<p>Studio would run <code>${esc(d.proposal.command)}</code> on a clean copy of each checkpoint commit.${d.proposal.usual ? ` Your usual lab check is <code>${esc(d.proposal.usual)}</code>.` : ""}</p>`
+      : "<p>No command. Studio could then only keep the notebook.</p>";
+  return "";
+}
+
+function compareBody(d) {
+  return `<div class="variants">${d.variants
+    .map((v) => `<section><h3>${esc(v.letter)}${v.name ? ` <span class="muted">${esc(v.name)}</span>` : ""}</h3>${evidence(v.artifacts)}</section>`)
+    .join("")}</div><p class="muted">Names and scores stay hidden until you pick. Say what you saw: it becomes a check the lab must learn.</p>`;
+}
+
+function milestoneBody(d) {
+  const ms = state.run.lab.milestones.find((m) => m.id === d.milestoneId);
+  if (!ms) return "";
+  const cp = state.run.lab.checkpoints.find((c) => c.id === (ms.finalCheckpoint || ms.checkpointId));
+  const answers = { fixed: "Fixed", disproved: "Disproved", accepted: "Accepted as a gap", for_lead: "Yours to decide" };
+  return `<p>Commit ${commit(ms.commit)}. Claims:</p><ul>${ms.claims.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+    ${ms.reviews
+      .filter((r) => r.status === "done")
+      .map((r) => `<details class="review" data-key="review-${esc(r.id)}" ${r.findings.some((f) => f.response?.answer === "for_lead") ? "open" : ""}><summary><b>${esc(r.family)}</b>, ${esc(r.lens)} lens: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[r.ready]}${r.approach === "doubtful" ? ", doubts the approach" : ""}${r.weak ? " (weaker: not fully independent)" : ""}</summary>
+        <p class="prose">${esc(r.summary)}</p>
+        <ul class="findings">${r.findings.map((f) => `<li class="sev-${esc(f.severity)}"><b>${esc(f.title)}</b> <span class="muted">${esc(f.kind)}, ${esc(f.severity)}</span><p class="prose">${esc(f.detail)}</p>${f.response ? `<p><b>${answers[f.response.answer]}${f.response.commit ? ` in ${commit(f.response.commit)}` : ""}.</b> ${esc(f.response.detail)}</p>` : ""}</li>`).join("")}</ul>
+        ${threadLink(r.link, "Open the reviewer's thread")}</details>`)
+      .join("")}
+    ${cp ? checkSummary(cp) : ""}`;
+}
+
+const totalsOf = (cp) => {
+  const sum = (key) => {
+    const known = (cp.checks || []).filter((c) => c[key]);
+    return known.length ? { failed: known.reduce((n, c) => n + c[key].total - c[key].passed, 0), runs: known.reduce((n, c) => n + c[key].total, 0) } : null;
+  };
+  return { dev: sum("dev"), heldOut: sum("heldOut") };
+};
+
+function checkSummary(cp, full = false) {
+  const t = totalsOf(cp);
+  const sorted = cp.lineup.filter((x) => x.sorted).length;
+  const s = cp.sourcing;
+  const worse = (cp.changes || []).filter((c) => c.worse);
+  const better = (cp.changes || []).filter((c) => !c.worse);
+  return `<div class="check ${cp.trusted ? "trusted" : "untrusted"}">
+    <p><b>${cp.trusted ? "Trusted" : "Not trusted"}</b>: the checker sorted ${sorted} of ${cp.lineup.length} lineup examples right. ${cp.trusted ? "" : esc(cp.untrustedWhy)}</p>
+    <div class="numbers">${t.dev ? `<span><b>${t.dev.runs - t.dev.failed}/${t.dev.runs}</b> development runs held</span>` : ""}${t.heldOut ? `<span><b>${t.heldOut.runs - t.heldOut.failed}/${t.heldOut.runs}</b> held-out runs held</span>` : ""}${s?.total ? `<span><b>${s.sourced + s.taste + s.tuned}/${s.total}</b> numbers sourced${s.taste || s.tuned ? ` (${s.taste} taste, ${s.tuned} tuned)` : ""}</span>` : ""}</div>
+    ${worse.length ? `<p class="worse">Worse since ${esc(cp.since)}: ${worse.map((c) => `${esc(c.name)} ${c.split === "heldOut" ? "held-out " : ""}${c.from} → ${c.to}`).join("; ")}</p>` : ""}
+    ${better.length ? `<p class="better">Better since ${esc(cp.since)}: ${better.map((c) => `${esc(c.name)} ${c.split === "heldOut" ? "held-out " : ""}${c.from} → ${c.to}`).join("; ")}</p>` : ""}
+    ${s?.unsourced ? `<p class="muted">Not sourced: ${s.missing.map(esc).join(", ")}${s.unsourced > s.missing.length ? "…" : ""}</p>` : ""}
+    ${evidence(cp.pictures)}
+    ${full ? `<details data-key="lineup-${esc(cp.id)}"><summary>Lineup and checks</summary><table class="lineup"><thead><tr><th>Example</th><th>Should</th><th>Did</th><th>Caught by</th></tr></thead><tbody>${cp.lineup.map((x) => `<tr class="${x.sorted ? "" : "wrong"}"><td>${esc(x.name)}</td><td>${x.expect}</td><td>${x.result}</td><td>${esc(x.failed.join(", "))}${x.target && !x.failed.includes(x.target) ? ` <span class="muted">(should be ${esc(x.target)})</span>` : ""}</td></tr>`).join("")}</tbody></table>
+      <table class="lineup"><thead><tr><th>Check</th><th>Development</th><th>Held out</th></tr></thead><tbody>${cp.checks.map((c) => `<tr><td>${esc(c.name)}</td><td>${c.dev ? `${c.dev.passed}/${c.dev.total}` : ""}</td><td>${c.heldOut ? `${c.heldOut.passed}/${c.heldOut.total}` : ""}</td></tr>`).join("")}</tbody></table></details>` : ""}
+  </div>`;
+}
+
+function renderLab() {
+  const { run } = state;
+  if (!isLab(run)) return patch($("#lab"), "");
+  const L = run.lab;
+  const live = !run.settled && run.status !== "done";
+  const button = (action, label, extra = "") => (live ? `<button class="quiet" data-do="${action}" data-key="${action}" ${extra}>${label}</button>` : "");
+  const last = L.checkpoints.findLast((c) => c.status !== "checking");
+  const running = L.checkpoints.at(-1)?.status === "checking" ? L.checkpoints.at(-1) : null;
+  const promises = L.promises.filter((p) => p.status !== "retired");
+  const marks = { held: "proven", broken: "failed", untested: "unproven" };
+  const active = L.record.filter((r) => r.status === "active").reverse();
+  const lenses = L.lenses.filter((l) => l.status !== "dropped");
+  const rules = L.rules.filter((r) => r.status !== "cut");
+  const cut = L.rules.filter((r) => r.status === "cut");
+  const list = (items, render, empty) => (items.length ? `<ul class="items">${items.map(render).join("")}</ul>` : `<p class="muted">${empty}</p>`);
+  patch(
+    $("#lab"),
+    `<div class="focus">
+       ${L.focus ? `<h2>${esc(L.focus.now)}</h2><dl><dt>Done when</dt><dd>${esc(L.focus.doneWhen)}</dd><dt>Then</dt><dd>${esc(L.focus.unlocks)}</dd></dl>` : '<h2>No focus yet</h2><p class="muted">The researcher will agree with you what this stage is for.</p>'}
+       ${L.criteria.length ? `<ul class="criteria">${L.criteria.map((c) => `<li title="${esc(c.question)}"><b>${esc(c.name)}</b> ${esc(c.question)}</li>`).join("")}</ul>` : ""}
+     </div>
+     <section class="lab-block"><div class="heading"><h2>Lab check</h2><span class="muted">${running ? `Running on ${commit(running.commit)}` : last ? `${esc(last.id)} on ${commit(last.commit)}, ${ago(last.at)}` : L.command ? "Not run yet" : "None agreed yet"}</span></div>
+       ${last?.status === "done" ? checkSummary(last, true) : last ? `<p class="worse">${last.status === "failed" ? "The lab check exited with an error" : "Studio could not run or read the lab check"} on ${commit(last.commit)}.</p><pre>${esc(last.tail)}</pre>` : ""}
+       ${last ? `<p class="muted">${esc(last.note)}</p>` : ""}
+       <p class="muted">Held-out set: ${L.heldOut.length ? `${plural(L.heldOut.length, "seed")}, hidden from the researcher` : "none. Without one, good numbers may only mean the model was tuned to the seeds it sees."} ${button("lab-heldout", L.heldOut.length ? "Change" : "Set one")}</p>
+       ${L.checkpoints.length > 1 ? `<details data-key="checks-old"><summary>Earlier checks (${L.checkpoints.length - 1})</summary><ul class="items">${L.checkpoints.slice(0, -1).reverse().map((c) => { const t = totalsOf(c); return `<li>${esc(c.id)} ${commit(c.commit)} ${ago(c.at)}: ${c.status !== "done" ? "did not run" : c.trusted ? "trusted" : "not trusted"}${t.dev ? `, ${t.dev.runs - t.dev.failed}/${t.dev.runs} held` : ""}${t.heldOut ? `, held-out ${t.heldOut.runs - t.heldOut.failed}/${t.heldOut.runs}` : ""}. <span class="muted">${esc(clip(c.note, 140))}</span></li>`; }).join("")}</ul></details>` : ""}
+     </section>
+     <div class="lab-grid">
+       <section class="lab-block"><div class="heading"><h2>Promises</h2>${button("lab-promise", "Add a promise")}</div>
+         ${list(promises, (p) => `<li class="promise is-${p.status}">${icon(marks[p.status] || "unproven", p.status)}<span class="grow"><b>${esc(p.text)}</b><small>${{ held: "Holds", broken: `Broke at ${esc(p.brokeAt)}`, untested: "Not tested yet" }[p.status]}${p.value ? `: ${esc(p.value)}` : ""}. Test: ${esc(p.test)}${p.by === "relayed" ? ". Relayed from chat" : ""}</small></span>${live ? `<button class="quiet" data-do="lab-retire" data-id="${esc(p.id)}" data-text="${esc(p.text)}" data-key="retire-${esc(p.id)}">Give up</button>` : ""}</li>`, "Nothing is promised yet. A promise is something that must keep holding while the lab changes everything else.")}
+       </section>
+       <section class="lab-block"><div class="heading"><h2>Decided</h2>${button("lab-record", "Record a decision")}</div>
+         ${list(active.slice(0, 8), (r) => `<li><b>${esc(r.topic)}</b>: ${esc(r.decision)}${r.why ? ` <span class="muted">${esc(r.why)}</span>` : ""}<small>${r.by === "relayed" ? "Relayed from chat" : "You"}, ${ago(r.at)}</small></li>`, "Decisions you make in chat or here are kept, so nobody has to remember them.")}
+         ${active.length > 8 ? `<details data-key="decided-more"><summary>${active.length - 8} more</summary><ul class="items">${active.slice(8).map((r) => `<li><b>${esc(r.topic)}</b>: ${esc(r.decision)}</li>`).join("")}</ul></details>` : ""}
+       </section>
+     </div>
+     ${lenses.length ? `<section class="lab-block"><h2>By eye</h2>${list(lenses, (l) => `<li><b>“${esc(l.observation)}”</b><small>${{ open: "The researcher has to turn this into a check", named: `Will be the check ${esc(l.check)}, with ${esc(l.badExample)} as the bad example${l.problem ? `. ${esc(l.problem)}` : ""}`, covered: `Now the check ${esc(l.check)}, since ${esc(l.coveredAt)}` }[l.status]}${l.picked ? `. You picked ${esc(l.picked)}` : ""}</small>${live && l.status !== "covered" ? `<button class="quiet" data-do="lab-lens-drop" data-id="${esc(l.id)}" data-key="lens-drop-${esc(l.id)}">Needs no check</button>` : ""}</li>`, "")}</section>` : ""}
+     ${L.milestones.length ? `<section class="lab-block"><h2>Milestones</h2>${list([...L.milestones].reverse(), (m) => `<li><b>${esc(m.title)}</b><small>${{ reviewing: "Reviewers are reading it", responding: "The researcher is answering the reviewers", recheck: "Checking the fixes", with_lead: "Waiting for you above", passed: `Passed ${m.decidedAt ? ago(m.decidedAt) : ""}`, returned: `Sent back${m.leadNote ? `: ${esc(m.leadNote)}` : ""}` }[m.status]}. ${commit(m.commit)}. ${m.reviews.filter((r) => r.status === "done").map((r) => `${esc(r.family)}: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[r.ready]}`).join(", ")}</small></li>`, "")}</section>` : ""}
+     <details class="lab-block" data-key="notebook-rest"><summary><h2>Notebook</h2> <span class="muted">${plural(L.references.length, "reference")}, ${plural(L.rules.length, "rule")}, ${plural(L.candidates.length, "candidate")}, ${plural(L.findings.length, "finding")}</span></summary>
+       <h3>What we learned</h3>${list(L.findings.slice(-10).reverse(), (f) => `<li><b>${esc(f.title)}</b><small>${esc(f.measured)} (from ${esc(f.basis)}), ${ago(f.at)}</small></li>`, "Nothing recorded yet.")}
+       <h3>Rules</h3>${list(rules, (r) => `<li><b>${esc(r.name)}</b> <span class="muted">${r.status === "kept" ? "Kept" : "Trying"}</span><small>${esc(r.purpose)}${r.ablation ? ` Without it: ${esc(r.ablation)}` : ""}</small></li>`, "No rules yet.")}
+       ${cut.length ? `<p class="muted">Cut: ${cut.map((r) => `${esc(r.name)} (${esc(r.reason)})`).join("; ")}</p>` : ""}
+       ${L.candidates.length ? `<h3>Candidates</h3>${list(L.candidates, (c) => `<li><b>${esc(c.name)}</b> <span class="muted">${esc(c.status)}</span><small>${esc(c.idea)}${c.why ? ` ${esc(c.why)}` : ""}</small></li>`, "")}` : ""}
+       <h3>References</h3>${list(L.references, (r) => `<li><b>${esc(r.title)}</b> <span class="muted">${esc(r.type)}, ${esc(r.id)}</span><small>${/^https?:\/\//.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener noreferrer">${esc(clip(r.source, 80))}</a>` : esc(r.source)}. ${esc(r.supports)}${r.numbers.length ? ` ${r.numbers.map((n) => `${esc(n.name)} ${esc(n.value)}`).join("; ")}` : ""}</small>${evidence(r.files)}</li>`, "None yet. The researcher gathers them before inventing rules.")}
+       <p><a href="/api/runs/${encodeURIComponent(run.id)}/notebook" target="_blank" rel="noopener">The whole notebook as Markdown</a></p>
+     </details>`,
+  );
+}
+
+function renderLabTeam() {
+  const { run, config } = state;
+  const L = run.lab;
+  const researcher = run.members.find((m) => m.role === "builder" && !m.leftAt);
+  const stopped = ["paused", "done"].includes(run.status);
+  const ms = L.milestones.find((m) => ["reviewing", "responding", "recheck", "with_lead"].includes(m.status));
+  const asked = run.decisions.some((d) => d.status === "open");
+  const checking = L.checkpoints.at(-1)?.status === "checking";
+  const turn = stopped ? "" : run.decisions.some((d) => d.status === "open" && d.blocking) ? "lead" : checking ? "check" : ms?.status === "reviewing" ? "reviewers" : "builder";
+  const reading = ms?.reviews.filter((r) => ["launching", "reading"].includes(r.status)) || [];
+  const lastReview = L.milestones.flatMap((m) => m.reviews).filter((r) => r.status === "done").at(-1);
+  const quiet = researcher?.quietUntil && Date.parse(researcher.quietUntil) > Date.now();
+  const node = (id, name, who, now, foot = "") => `<li class="${turn === id ? "turn" : ""}"><b>${name}</b><small>${esc(who)}</small><p>${now}</p><footer>${foot}</footer></li>`;
+  const reviewers = config.reviewers?.length ? config.reviewers.join(", ") : config.critic || "Another model";
+  patch(
+    $("#team"),
+    `<div class="heading"><h2>Team</h2><span class="muted">${{ lead: "Your turn", check: "Studio's turn", reviewers: "The reviewers' turn", builder: "The researcher's turn" }[turn] || (run.status === "done" ? "Closed" : "Stopped")}</span></div>
+     <ol class="map">
+      ${node("builder", "Researcher", researcher?.model || config.builder || "Any model", turn === "builder" ? esc(researcher?.doing || (L.focus ? "Exploring" : "Framing the lab with you")) : "Waiting", researcher ? `<span>${run.silent ? "Quiet since" : "Last seen"} ${ago(researcher.lastSeenAt)}${quiet ? ", long job announced" : ""}</span>${threadLink(researcher.link, "Open thread")}` : "<span>Not connected yet</span>")}
+      ${node("check", "Lab check", L.command ? "Run by Studio on a clean copy" : "None agreed", checking ? "Running" : L.checkpoints.length ? `${plural(L.checkpoints.length, "checkpoint")} so far` : "Runs at each checkpoint")}
+      ${node("reviewers", "Reviewers", reading.length ? reading.map((r) => r.model || "Any model").join(", ") : lastReview?.model || reviewers, reading.length ? `${plural(reading.length, "reviewer")} reading "${esc(clip(ms.title, 60))}"` : lastReview ? `Last: ${{ yes: "ready", with_fixes: "ready once fixed", no: "not ready" }[lastReview.ready]}` : "Start fresh at each milestone", reading.map((r) => threadLink(r.link, "Open")).join(" "))}
+      ${node("lead", "You", "Lead", asked ? "Something is waiting above" : "Talk in chat. Decisions are kept")}
+     </ol>`,
+  );
+}
+
+const NEWS = new Set(["agreed", "check_failed", "judged", "risk", "risk_resolved", "paused", "resumed", "builder_changed", "fresh_start", "explore", "answered", "submitted", "disputed", "accepted",
+  "focus", "criteria", "checker", "checkpoint", "promise", "promise_broken", "promise_kept", "picked", "lens_covered", "milestone", "reviewed", "milestone_passed", "milestone_back", "finding", "recorded"]);
 
 function renderDigest() {
   const { run } = state;
@@ -359,6 +505,7 @@ function lastSubmission() {
 function renderTeam() {
   const { run, config } = state;
   if (!run || run.legacy) return patch($("#team"), "");
+  if (isLab(run)) return renderLabTeam();
   const builder = run.members.find((m) => m.role === "builder" && !m.leftAt);
   const scouts = run.members.filter((m) => m.role === "scout" && !m.leftAt);
   const sub = run.submissions.at(-1);
@@ -424,24 +571,24 @@ function renderTalk() {
   if (!run) return patch($("#talk"), "");
   const live = !run.legacy && !run.settled;
   const items = [
-    ...run.reports.filter((p) => !p.replyTo).map((p) => ({ ...p, who: "builder" })),
+    ...run.reports.filter((p) => !p.replyTo).map((p) => ({ ...p, who: "agent" })),
     ...(run.messages || []).filter((m) => m.kind === "note").map((m) => ({ ...m, who: "you" })),
   ].sort((a, b) => b.at.localeCompare(a.at));
   const builder = run.members?.find((m) => m.role === "builder" && !m.leftAt);
   const delivery = (m) =>
-    m.status === "done" ? "" : m.status === "seen" ? `Read ${ago(m.seenAt)}, no answer yet` : run.status === "paused" ? "Arrives when you resume" : run.delivery.route === "none" || run.delivery.error ? "Read at the builder's next check-in" : "On its way";
+    m.status === "done" ? "" : m.status === "seen" ? `Read ${ago(m.seenAt)}, no answer yet` : run.status === "paused" ? "Arrives when you resume" : run.delivery.route === "none" || run.delivery.error ? `Read at the ${role(run)}'s next check-in` : "On its way";
   patch(
     $("#talk"),
     `<div class="heading"><h2>Main thread</h2>${threadLink(builder?.link, "Open in T3")}</div>
-     ${live ? `<form data-do="tell"><label><span class="sr">Tell the team</span><textarea rows="3" data-draft="tell-${esc(run.id)}" data-key="tell" placeholder="Tell the team something" required></textarea></label><div class="row"><button class="primary" data-key="send">Send</button><small class="muted">Reaches the builder between steps</small><span class="grow"></span>${draftButton("tell")}</div></form>` : ""}
+     ${live ? `<form data-do="tell"><label><span class="sr">Tell the team</span><textarea rows="3" data-draft="tell-${esc(run.id)}" data-key="tell" placeholder="Tell the team something" required></textarea></label><div class="row"><button class="primary" data-key="send">Send</button><small class="muted">Reaches the ${role(run)} between steps</small><span class="grow"></span>${draftButton("tell")}</div></form>` : ""}
      <ol class="feed">${items
        .slice(0, 60)
        .map((m) =>
          m.who === "you"
-           ? `<li class="mine"><small>You, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p>${m.reply ? `<blockquote><small>Builder, ${ago(m.doneAt)}</small><p class="prose">${esc(m.reply)}</p></blockquote>` : `<small>${delivery(m)}</small>`}</li>`
-           : `<li><small>${run.legacy ? "Team" : "Builder"}, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p></li>`,
+           ? `<li class="mine"><small>You, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p>${m.reply ? `<blockquote><small>${Role(run)}, ${ago(m.doneAt)}</small><p class="prose">${esc(m.reply)}</p></blockquote>` : `<small>${delivery(m)}</small>`}</li>`
+           : `<li><small>${run.legacy ? "Team" : Role(run)}, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p></li>`,
        )
-       .join("") || '<li class="muted">Short reports from the builder appear here.</li>'}</ol>`,
+       .join("") || `<li class="muted">Short reports from the ${role(run)} appear here.</li>`}</ol>`,
   );
 }
 
@@ -453,6 +600,7 @@ function render() {
   renderDrafts();
   renderDecisions();
   renderDigest();
+  renderLab();
   renderOutcomes();
   renderTeam();
   renderWork();
@@ -524,15 +672,21 @@ const ACTIONS = {
   new: () =>
     dialog(
       "New goal",
-      `<label>What do you want to be true at the end?<textarea name="goal" rows="5" required minlength="15" placeholder="Describe the result, not the steps"></textarea></label>
+      `<fieldset class="modes"><legend>How to work on it</legend>
+         <label class="choice"><input type="radio" name="mode" value="work" checked/><span>Work<small>You know what done looks like. Agree outcomes, one builder makes them true, and a critic checks the proof.</small></span></label>
+         <label class="choice"><input type="radio" name="mode" value="lab"/><span>Lab<small>The right answer is not known yet. Explore with a researcher: references, experiments, picks by eye and reviews at milestones.</small></span></label></fieldset>
+       <label>What do you want to be true at the end?<textarea name="goal" rows="5" required minlength="15" placeholder="Describe the result, not the steps"></textarea></label>
        ${draftButton("goal")}
        <label>Short name<input name="title" required maxlength="100"/></label>
-       <fieldset><legend>Who judges the work</legend>
+       <label class="lab-only">Lab check, if you have one<input name="labCommand" placeholder="For example: node lab/run.js"/><small>Studio runs it on a clean copy of each checkpoint. The researcher can propose one later.</small></label>
+       <fieldset class="work-only"><legend>Who judges the work</legend>
          <label class="choice"><input type="radio" name="team" value="reviewed" checked/><span>A separate critic<small>${esc(state.config.critic || "Another model")} judges each submission. You decide at the end.</small></span></label>
          <label class="choice"><input type="radio" name="team" value="solo"/><span>I do<small>Cheaper and better for small or visual work. You judge each submission.</small></span></label></fieldset>
        <label>Kind of work<select name="recipe">${[...state.config.recipes].sort((a, b) => (b.id === "general") - (a.id === "general")).map((r) => `<option value="${esc(r.id)}">${esc(r.name)}: ${esc(r.description)}</option>`).join("")}</select></label>
        <label>Project folder<input name="repoPath" value="${esc(state.config.repoPath)}" required/></label>`,
       async (data) => {
+        if (data.mode === "lab") delete data.team;
+        else delete data.labCommand;
         const { runId } = await api("runs", data);
         finishDraft("goal");
         await load(runId);
@@ -564,7 +718,14 @@ const ACTIONS = {
   explore: (el) =>
     dialog("Explore an idea", `<p class="muted">Opens a read-only thread in T3 Code. The builder keeps working.</p>${area("text", "What do you want to explore?", el.dataset.text, "required")}${draftButton("explore")}`, (d) => act("explore", d).then(() => finishDraft("explore")).then(() => toast("The thread will appear in T3 Code and under recent news.")), "Open thread"),
   fresh: () => dialog("Start a different approach", `<p>Every outcome must be proven again and open tasks are parked. Earlier commits stay in Git.</p>${area("reason", "What was wrong with this approach?", "", 'required minlength="5"')}${draftButton("fresh")}`, (d) => act("fresh-start", d).then(() => finishDraft("fresh")), "Start fresh"),
-  replace: () => dialog("Replace the builder", "<p>Stops the current builder thread and opens a new one. It picks up from the outcomes, tasks and commits recorded here.</p>", () => act("replace-builder"), "Replace"),
+  replace: () => dialog(`Replace the ${role(state.run)}`, `<p>Stops the current ${role(state.run)} thread and opens a new one. It picks up from ${isLab(state.run) ? "the notebook" : "the outcomes, tasks"} and commits recorded here.</p>`, () => act("replace-builder"), "Replace"),
+  "dispute-record": (el) => act("dispute", { recordId: el.dataset.id }).then(() => toast("Taken back. The researcher was told to ask you.")),
+  "lab-close": () => dialog("Close the lab", `<p>The researcher is told to stop. The notebook, checks and evidence stay.</p>${area("summary", "What did the lab settle?", "", 'placeholder="Optional. Goes into the notebook."')}`, (d) => act("lab-close", d), "Close the lab"),
+  "lab-record": () => dialog("Record a decision", `<label>About<input name="topic" required minlength="3" maxlength="120" placeholder="For example: River rules"/></label>${area("decision", "What you decided", "", 'required minlength="3"')}${area("why", "Why", "", 'placeholder="Optional"')}`, (d) => act("lab-record", d).then(() => toast("Recorded. The researcher was told.")), "Record"),
+  "lab-promise": () => dialog("Add a promise", `<p class="muted">Something that must stay true from now on. Every trusted lab check tests it, and Studio tells you if it breaks.</p>${area("text", "What must stay true", "", 'required minlength="3"')}${area("test", "How the lab check tests it", "", 'required minlength="10" placeholder="For example: no river cell is higher than the one before it, on every seed"')}`, (d) => act("lab-promise", d).then(() => toast("The researcher will add it to the lab check.")), "Add"),
+  "lab-retire": (el) => dialog("Give up this promise", `<p>${esc(el.dataset.text)}</p>${area("reason", "Why it no longer has to hold", "", 'required minlength="4"')}`, (d) => act("lab-retire", { ...d, promiseId: el.dataset.id }), "Give it up"),
+  "lab-heldout": () => dialog("Held-out seeds", `<p class="muted">Seeds the researcher never sees. The lab check gets them, and only totals come back, so you can tell real progress from tuning.</p><label>Make new random seeds<input name="generate" type="number" min="1" max="100" placeholder="How many, for example 10"/></label>${area("seeds", "Or paste your own, separated by commas", (state.run.lab.heldOut || []).join(", "))}`, (d) => act("lab-heldout", d.generate ? { generate: Number(d.generate) } : { seeds: d.seeds }), "Save"),
+  "lab-lens-drop": (el) => act("lab-lens-drop", { lensId: el.dataset.id, reason: "You said it needs no check" }),
   settle: () => act("settle", { settled: true }).then(() => toast("Put away.")),
   reopen: () => act("settle", { settled: false }),
   delete: () => dialog("Delete this goal", `<p>Moves “${esc(state.run.title)}” and its evidence to the <code>runs/archive</code> folder.</p>`, () => act("delete"), "Delete"),

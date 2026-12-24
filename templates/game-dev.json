@@ -15,5 +15,23 @@
       "check": "Paired captures of the same place with and without the cut at years 0, 2 and 4",
       "falsifier": "The two series look the same without a label, or the change needs a chart to notice"
     }
+  ],
+  "criteria": [
+    {
+      "name": "Reads right",
+      "question": "Would a player understand what they see?"
+    },
+    {
+      "name": "Feels right",
+      "question": "Does it feel good in play, not only in numbers?"
+    },
+    {
+      "name": "Holds up",
+      "question": "Does it hold on unseen seeds and saves?"
+    },
+    {
+      "name": "Earns its place",
+      "question": "Does each rule change what the player sees?"
+    }
   ]
 }

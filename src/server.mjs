@@ -332,6 +332,8 @@ export function createServer({
           environmentId: config.environmentId,
           builder: config.builder?.model || "",
           critic: config.critic?.model || "",
+          reviewers: (config.reviewers || []).map((m) => m.model),
+          labCommand: config.labCommand || "",
           recipes: Object.values(recipes),
           route: studio.route(),
           sleep: studio.sleep,

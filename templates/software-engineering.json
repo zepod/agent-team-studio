@@ -14,5 +14,19 @@
       "check": "End-to-end test log plus a recording from cart to receipt on the submitted commit",
       "falsifier": "The test stubs payment, or passes with the new code removed"
     }
+  ],
+  "criteria": [
+    {
+      "name": "Correct",
+      "question": "Does it give the right answer on real cases?"
+    },
+    {
+      "name": "Holds up",
+      "question": "Does it survive inputs it was not built around?"
+    },
+    {
+      "name": "Simple",
+      "question": "Is it the simplest thing that works?"
+    }
   ]
 }
