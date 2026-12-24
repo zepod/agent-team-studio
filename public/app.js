@@ -1,1276 +1,637 @@
-const $ = (s) => document.querySelector(s),
-  esc = (x) =>
-    String(x ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;");
-let cfg,
-  r,
-  list,
-  spec,
-  tpl,
-  guard,
-  stageProgress,
-  criteriaSync,
-  teamAlignment,
-  userAction = null,
-  sleepState = { armed: false, status: "idle", busyReason: null },
-  remoteState = { enabled: false, status: "stopped", publicUrl: null, magicUrl: null },
-  selection = "thread",
-  navLayer = "detail",
-  seq = 0,
-  actions = [],
-  timer;
-const lanes = {
-  active: "Active",
-  next: "Up next",
-  deferred: "Deferred",
-  done: "Done",
+const $ = (selector, root = document) => root.querySelector(selector);
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const LAST_RUN = "studio.run";
+const state = { config: null, runs: [], run: null, id: decodeURIComponent(location.hash.slice(1)) || localStorage.getItem(LAST_RUN), since: {}, showOld: false, allNews: false };
+const drafts = new Map();
+
+const ICONS = {
+  proven: '<path d="m5 10.5 3.2 3.2L15 7"/>',
+  failed: '<path d="m6 6 8 8m0-8-8 8"/>',
+  recheck: '<path d="M15.5 10a5.5 5.5 0 1 1-1.7-4M14 3v3.2h-3.2"/>',
+  unproven: '<circle cx="10" cy="10" r="5"/>',
+  claimed: '<circle cx="10" cy="10" r="5"/>',
+  locked: '<rect x="5.5" y="9" width="9" height="6.5" rx="1.2"/><path d="M7.5 9V7a2.5 2.5 0 0 1 5 0v2"/>',
+  more: '<circle cx="4.5" cy="10" r=".9"/><circle cx="10" cy="10" r=".9"/><circle cx="15.5" cy="10" r=".9"/>',
 };
-const steps = {
-  director: ["gate_design", "gate_review"],
-  thinking: ["design"],
-  consolidator: ["contract", "architect", "evaluator"],
-  worker: ["loops", "delivery"],
-  harness: ["det_gate"],
-  auditor: [],
-};
-const time = (s) =>
-  new Date(s).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-const btn = (html, fn, cls = "", attrs = "") =>
-  `<button type="button" class="${cls}" data-a="${actions.push(fn) - 1}" ${attrs}>${html}</button>`;
-const pick = (label, key, cls = "", attrs = "") =>
-  btn(
-    label,
-    () => select(key),
-    cls + (key === selection ? " current" : ""),
-    attrs,
-  );
-const options = (items, selected) =>
-  items
-    .map(
-      ([v, l]) =>
-        `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(l)}</option>`,
-    )
-    .join("");
-const heading = (name, action = "") =>
-  `<div class="heading"><h2>${esc(name)}</h2>${action}</div>`;
-const stamp = (s) =>
-  `<small class="dot ${esc(s)}">${esc(s?.replaceAll("_", " "))}</small>`;
-const choices = (items, selected, fn) =>
-  `<div class="row">${Object.entries(items)
-    .map(([v, l]) => btn(esc(l), () => fn(v), v === selected ? "current" : ""))
-    .join("")}</div>`;
-function notice(msg) {
-  let el = $("[role=alert]");
-  el.hidden = false;
-  el.textContent = msg;
-  clearTimeout(timer);
-  timer = setTimeout(() => (el.hidden = true), 5500);
+const icon = (name, label = "") =>
+  `<svg class="icon ${name}" viewBox="0 0 20 20" ${label ? `role="img" aria-label="${esc(label)}"` : 'aria-hidden="true"'}>${ICONS[name]}</svg>`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const commit = (id) => (id ? `<code>${esc(id.slice(0, 7))}</code>` : "");
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+
+function ago(at) {
+  const minutes = Math.round((Date.now() - Date.parse(at)) / 60000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 36 * 60) return `${Math.round(minutes / 60)} h ago`;
+  return new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
-async function api(path, body, method) {
-  const res = await fetch(
-    "/api/" + path,
-    method
-      ? { method }
-      : body
-        ? {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body),
-          }
-        : {},
-  );
-  const data = await res.json();
-  if (!res.ok) throw Error(data.error || res.status);
+const when = (at) => `<time datetime="${esc(at)}" title="${esc(new Date(at).toLocaleString())}">${ago(at)}</time>`;
+
+/** T3 Code opens t3code:// links on this PC. */
+function threadLink(link, label) {
+  const match = String(link || "").match(/t3-thread:\/\/v2\/([^/]+)\/([^)\s]+)/);
+  if (!match) return "";
+  const thread = (() => { try { return decodeURIComponent(match[2]); } catch { return match[2]; } })();
+  return `<a class="quiet" href="t3code://threads/${encodeURIComponent(match[1])}/${encodeURIComponent(thread)}">${esc(label)}</a>`;
+}
+
+async function api(route, body) {
+  const res = await fetch(`/api/${route}`, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (res.status === 401) return location.reload();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Studio answered ${res.status}`);
   return data;
 }
-async function settleGoal(item, settled = true) {
-  await api("runs/" + encodeURIComponent(item.id) + "/settle", { settled });
-  notice(
-    settled
-      ? `Settled "${item.title}" — hidden from active goals, available under Settled.`
-      : `Reopened "${item.title}".`,
+const act = async (action, body = {}) => {
+  const out = await api(`runs/${encodeURIComponent(state.id)}/${action}`, body);
+  await load();
+  return out;
+};
+
+let toastTimer;
+function toast(text, bad = false) {
+  const el = $("#toast");
+  el.textContent = text;
+  el.className = bad ? "bad" : "";
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), bad ? 8000 : 4000);
+}
+
+/** Replaces a section only when it changed, keeping typed text, focus and open details. */
+function patch(el, html) {
+  if (el.last === html) return;
+  el.last = html;
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const key = active?.dataset.key;
+  const range = active && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+  const open = new Set([...el.querySelectorAll("details[open]")].map((d) => d.dataset.key));
+  el.innerHTML = html;
+  for (const d of el.querySelectorAll("details[data-key]")) if (open.has(d.dataset.key)) d.open = true;
+  for (const input of el.querySelectorAll("[data-draft]")) input.value = drafts.get(input.dataset.draft) || "";
+  if (!key) return;
+  const again = el.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  again?.focus({ preventScroll: true });
+  if (range && again?.setSelectionRange) again.setSelectionRange(...range);
+}
+
+const evidenceUrl = (file) => `/api/runs/${encodeURIComponent(state.id)}/evidence/${encodeURIComponent(file)}`;
+const isImage = (file) => /\.(png|jpe?g|webp|gif|svg)$/.test(file);
+
+function evidence(artifacts) {
+  if (!artifacts?.length) return "";
+  const pictures = artifacts.filter((a) => isImage(a.file));
+  const files = artifacts.filter((a) => !isImage(a.file));
+  return (
+    (pictures.length
+      ? `<div class="shots">${pictures.map((a) => `<button class="shot" data-do="zoom" data-file="${esc(a.file)}" data-caption="${esc(a.caption || a.name)}" data-key="shot-${esc(a.id)}"><img src="${evidenceUrl(a.file)}" alt="${esc(a.caption || a.name)}"/><span>${esc(a.caption || a.name)}</span></button>`).join("")}</div>`
+      : "") +
+    (files.length
+      ? `<ul class="files">${files.map((a) => `<li><a href="${evidenceUrl(a.file)}" target="_blank" rel="noopener">${esc(a.name)}</a>${a.caption ? ` <span class="muted">${esc(a.caption)}</span>` : ""}</li>`).join("")}</ul>`
+      : "")
   );
-  if (settled && r?.id === item.id) {
-    selection = "thread";
-    const nextActive = list.find((x) => !x.settled && x.id !== item.id);
-    if (nextActive) return load(nextActive.id);
-    navLayer = "goals";
-  }
-  await load(settled ? r?.id : item.id);
 }
-async function load(id = r?.id) {
-  const n = ++seq;
-  const { runs } = await api("runs");
-  if (n !== seq) return;
-  if (!runs.length) {
-    const demo = await api("runs/demo", {});
-    return load(demo.run.id);
-  }
-  const activeRuns = runs.filter((x) => !x.settled);
-  if (!runs.some((x) => x.id === id)) id = (activeRuns[0] || runs[0]).id;
-  const data = await api("runs/" + id);
-  if (n !== seq) return;
-  list = runs;
-  r = data.run;
-  guard = data.stopGuard;
-  stageProgress = data.stageProgress || null;
-  criteriaSync = data.criteriaSync || null;
-  teamAlignment = data.teamAlignment || null;
-  userAction = data.userAction || null;
-  localStorage.setItem("studio.run", id);
-  tpl = cfg.templates[r.templateId] || cfg.templates[cfg.defaultTemplate];
-  spec =
-    cfg.teamSpecsByTemplate[tpl.id][r.profile] ||
-    cfg.teamSpecsByTemplate[tpl.id].lean;
-  render();
+
+// Sections
+
+function renderTop() {
+  const { config, runs, run } = state;
+  const waiting = runs.filter((r) => r.needsYou && r.id !== state.id).length;
+  const current = runs.filter((r) => !r.settled || r.id === state.id);
+  const live = run && !run.legacy;
+  const item = (action, label, note = "", cls = "") =>
+    `<button data-do="${action}" class="${cls}" data-key="menu-${action}"><span>${label}</span>${note ? `<small>${note}</small>` : ""}</button>`;
+  const menu = [
+    live && !run.settled && run.status !== "paused" && run.status !== "done" && item("pause", "Pause the team", "Stops the threads. Nothing is lost."),
+    live && !run.settled && item("explore", "Explore an idea", "Opens a separate read-only thread."),
+    live && !run.settled && run.agreedAt && run.status !== "paused" && item("fresh", "Start a different approach", "Old proof stops counting. Commits stay."),
+    live && !run.settled && ["running", "agreeing"].includes(run.status) && item("replace", "Replace the builder", "For a thread that is stuck or lost."),
+    live && (run.settled ? item("reopen", "Reopen this goal") : item("settle", "Put this goal away", "Hides it from the list.")),
+    run && (run.legacy || run.settled || ["paused", "done"].includes(run.status)) && item("delete", "Delete this goal", "Moves it to the archive folder.", "danger"),
+    "<hr/>",
+    item("sleep", config.sleep.armed ? "Cancel sleep when done" : "Sleep this PC when done", config.sleep.armed ? esc(config.sleep.note) : "Waits until every team is idle."),
+    item("remote", "Open on your phone", config.remote.publicUrl ? "Remote access is on." : "Remote access is off."),
+  ].filter(Boolean);
+  patch(
+    $("#top"),
+    `<strong><svg viewBox="0 0 26 26" aria-hidden="true"><path d="M2 19 13 3l11 16H2Zm6 4h10M9 15l4-6 4 6"/></svg><span>Agent Team Studio</span></strong>
+     <label class="goal-pick"><span class="sr">Goal</span><select data-do="open" data-key="goal-pick">${current.map((r) => `<option value="${esc(r.id)}" ${r.id === state.id ? "selected" : ""}>${esc(r.title)}${r.needsYou ? " (needs you)" : ""}</option>`).join("") || "<option>No goals yet</option>"}</select></label>
+     <span class="grow"></span>
+     ${waiting ? `<span class="muted elsewhere">${plural(waiting, "other goal")} need${waiting === 1 ? "s" : ""} you</span>` : ""}
+     ${config.sleep.armed ? '<span class="muted elsewhere">This PC will sleep when done</span>' : ""}
+     <button data-do="new" data-key="new" class="primary">New goal</button>
+     <details class="menu" data-key="menu"><summary aria-label="More actions">${icon("more")}</summary><div>${menu.join("")}</div></details>`,
+  );
 }
-async function post(path, body = {}) {
-  const id = r.id;
-  const result = await api("runs/" + id + "/" + path, body);
-  if (result.error) notice(result.error);
-  if (path === "pause" && r.mode === "live")
-    notice(
-      result.liveDispatched
-        ? "Interruption requested. Confirm external threads have stopped."
-        : "Workflow paused. External threads may still run.",
+
+function renderGoals() {
+  const row = (r) =>
+    `<button data-do="open" data-id="${esc(r.id)}" data-key="goal-${esc(r.id)}" class="goal ${r.id === state.id ? "current" : ""}" ${r.id === state.id ? 'aria-current="page"' : ""}><span>${esc(r.title)}</span><small class="${r.needsYou ? "you" : r.headline.tone === "bad" ? "bad" : ""}">${r.legacy ? `Record, ${ago(r.updatedAt)}` : r.needsYou ? "Needs you" : `${esc(r.headline.title)}`}</small></button>`;
+  const open = state.runs.filter((r) => !r.settled);
+  const old = state.runs.filter((r) => r.settled);
+  patch(
+    $("#goals"),
+    `<h2>Goals</h2>${open.map(row).join("") || '<p class="muted">Nothing is running.</p>'}
+     ${old.length ? `<details data-key="old" ${old.some((r) => r.id === state.id) ? "open" : ""}><summary>Put away (${old.length})</summary>${old.map(row).join("")}</details>` : ""}`,
+  );
+}
+
+function renderStatus() {
+  const { run, config } = state;
+  if (!run) {
+    patch(
+      $("#status"),
+      `<h1>Give the team a goal</h1>
+       <p class="lead">You and the builder agree what counts as done. One agent builds. Studio runs the agreed check on every submission, and a critic from another model judges the evidence without hearing the builder's side. You are asked only when a decision is yours.</p>
+       <p><button class="primary" data-do="new" data-key="empty-new">New goal</button></p>
+       <p class="muted">Project: ${esc(config.workspace)}. You can also ask an agent in T3 Code to start one.</p>
+       ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}`,
     );
-  if (id === r.id) await load(id);
-}
-function select(key) {
-  selection = key;
-  render();
-  $("#inspector").scrollTop = 0;
-  if (innerWidth <= 850) $("#inspector").scrollIntoView();
-}
-async function toggleSleepWhenDone() {
-  const next = !sleepState?.armed;
-  const res = await api("sleep-when-done", { armed: next });
-  sleepState = res.sleepWhenDone || { armed: next };
-  notice(
-    sleepState.armed
-      ? "Sleep when done armed — this PC will sleep once all team work finishes."
-      : "Sleep when done cancelled.",
+    return;
+  }
+  const h = run.headline;
+  const failed = run.delivery?.failed || [];
+  const noRoute = !run.legacy && run.delivery.route === "none" && !run.members.some((m) => m.role === "builder" && !m.leftAt) && run.status !== "done";
+  patch(
+    $("#status"),
+    `<p class="goal-title">${esc(run.title)}</p>
+     <h1 class="tone-${h.tone}">${esc(h.title)}</h1>
+     ${h.detail ? `<p class="lead">${esc(h.detail)}</p>` : ""}
+     <div class="row">
+       ${run.status === "paused" && !run.settled ? '<button class="primary" data-do="resume" data-key="resume">Resume</button>' : ""}
+       ${failed.map((f) => `<button class="primary" data-do="retry" data-id="${esc(f.id)}" data-key="retry">Try again</button>`).slice(0, 1).join("")}
+       ${run.silent ? '<button class="primary" data-do="replace" data-key="replace-now">Replace the builder</button>' : ""}
+       ${run.settled && !run.legacy ? '<button data-do="reopen" data-key="reopen">Reopen</button>' : ""}
+     </div>
+     ${!run.legacy && run.delivery.error ? `<p class="note">${esc(run.delivery.error)}. Threads are not being started or woken until that works again.</p>` : ""}
+     ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}
+     ${noRoute ? `<div class="note"><p>Studio cannot open T3 threads by itself right now. Start one and paste this:</p><p><code>Use Agent Team Studio. You are the builder for run ${esc(run.id)}. Call studio_next first.</code></p></div>` : ""}
+     <details data-key="goal-text"><summary>The goal${run.checkCommand ? " and the agreed check" : ""}</summary><p class="prose">${esc(run.goal)}</p>${run.checkCommand ? `<p>Studio runs <code>${esc(run.checkCommand)}</code> on every submitted commit.</p>` : ""}${run.invariants?.length ? `<p>Always true:</p><ul>${run.invariants.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}</details>`,
   );
-  render();
 }
-function openRemoteModal() {
-  const isLocal = ["localhost", "127.0.0.1"].includes(location.hostname);
-  const d = $("dialog"),
-    form = $("form");
-  const draw = () => {
-    const running = remoteState?.status === "running" && remoteState?.publicUrl;
-    form.innerHTML =
-      heading("Phone & Remote Access") +
-      `<p class="small">Exposes Agent Team Studio over HTTPS via Cloudflare Tunnel, gated by your local access token (stored in <code>.env.local</code>).</p>` +
-      (running
-        ? `<label>Public URL<input readonly value="${esc(remoteState.publicUrl)}"></label>` +
-          (remoteState.magicUrl
-            ? `<label>One-tap phone login link<input readonly value="${esc(remoteState.magicUrl)}"></label>`
-            : "") +
-          `<div class="row" style="margin-top:12px">${
-            remoteState.magicUrl
-              ? `<button type="button" class="primary" id="copy-magic">Copy phone login link</button>`
-              : ""
-          }${isLocal ? `<button type="button" id="stop-tunnel">Stop tunnel</button>` : ""}<button type="button" id="cancel">Close</button></div>`
-        : `<p class="small">${remoteState?.error ? `<span class="failed">${esc(remoteState.error)}</span>` : "Tunnel is currently stopped."}</p>` +
-          `<div class="row" style="margin-top:12px">${
-            isLocal
-              ? `<button type="button" class="primary" id="start-tunnel">Start public HTTPS URL</button>`
-              : ""
-          }<button type="button" id="cancel">Close</button></div>`);
-    $("#cancel").onclick = () => d.close();
-    const copyBtn = $("#copy-magic");
-    if (copyBtn) {
-      copyBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(remoteState.magicUrl);
-          notice("Copied one-tap phone login link.");
-        } catch {
-          notice("Select and copy the link from the box above.");
-        }
-      };
-    }
-    const startBtn = $("#start-tunnel");
-    if (startBtn) {
-      startBtn.onclick = async () => {
-        startBtn.disabled = true;
-        startBtn.textContent = "Starting Cloudflare Tunnel…";
-        try {
-          const res = await api("remote", { enabled: true });
-          remoteState = res.remote || remoteState;
-          render();
-          draw();
-        } catch (err) {
-          remoteState = { ...remoteState, error: err.message };
-          draw();
-        }
-      };
-    }
-    const stopBtn = $("#stop-tunnel");
-    if (stopBtn) {
-      stopBtn.onclick = async () => {
-        stopBtn.disabled = true;
-        const res = await api("remote", { enabled: false });
-        remoteState = res.remote || { enabled: false, status: "stopped" };
-        render();
-        draw();
-      };
-    }
-  };
-  draw();
-  d.showModal();
+
+const STAGES = { core: "Core", reliability: "Then make it hold up", polish: "Then polish" };
+
+function proposal(decision) {
+  const now = new Map(state.run.outcomes.map((o) => [o.id, o]));
+  const changing = decision.kind === "brief_change";
+  const rows = decision.proposal.outcomes.map((o) => {
+    const old = now.get(o.id);
+    const mark = !changing ? "" : !old ? "New" : ["title", "check", "falsifier", "stage", "judgedBy"].some((k) => old[k] !== o[k]) ? "Changed" : "Same";
+    return `<li><b>${esc(o.title)}</b>${mark ? ` <span class="muted">${mark}</span>` : ""}
+      <dl><dt>Shown by</dt><dd>${esc(o.check)}</dd><dt>Not done if</dt><dd>${esc(o.falsifier)}</dd>${o.judgedBy === "check" ? "<dt>Settled by</dt><dd>The agreed check alone, without a critic</dd>" : ""}${mark === "Changed" ? `<dt>Was</dt><dd>${esc(old.title)}. ${esc(old.check)} Not done if: ${esc(old.falsifier)}</dd>` : ""}</dl></li>`;
+  });
+  const gone = changing ? state.run.outcomes.filter((o) => !decision.proposal.outcomes.some((p) => p.id === o.id)) : [];
+  const command = decision.proposal.checkCommand;
+  return `<ol class="proposal">${rows.join("")}</ol>
+    ${decision.proposal.team === "solo" ? "<p>There is no critic on this goal. You judge each submission yourself.</p>" : ""}
+    ${gone.length ? `<p>Would be dropped: ${gone.map((o) => esc(o.title)).join("; ")}</p>` : ""}
+    <p>${command ? `On every submission Studio runs <code>${esc(command)}</code> on this PC.` : "No automatic check was proposed. Only the critic and you will judge the work."}${"usualCheck" in decision.proposal ? ` <b>${decision.proposal.usualCheck ? `Your usual check is <code>${esc(decision.proposal.usualCheck)}</code>.` : "This command is new, so read it before you agree."}</b>` : ""}</p>
+    ${decision.proposal.repoPath.toLowerCase() === state.config.repoPath.toLowerCase() ? "" : `<p>Works in <code>${esc(decision.proposal.repoPath)}</code>, not your usual project.</p>`}`;
 }
-function render() {
-  actions = [];
-  const waiting = r.status === "waiting_human" && !r.paused;
-  const needsUser = Boolean(userAction?.required);
-  document.title = needsUser
-    ? `⚠ Action needed · ${r.title} · Agent Team Studio`
-    : `${r.title} · Agent Team Studio`;
-  const risks = r.risks.filter((x) => x.status !== "resolved");
-  const activeGoals = list.filter((x) => !x.settled);
-  const settledGoals = list.filter((x) => x.settled);
-  const dropdownRuns = r.settled
-    ? [...activeGoals, list.find((x) => x.id === r.id)].filter(Boolean)
-    : activeGoals.length
-      ? activeGoals
-      : list;
-  const hasAuditorRole = Boolean(spec?.auditor);
-  $("#bar").innerHTML = `<select aria-label="Workspace run" id="runs">${options(
-    dropdownRuns.map((x) => [x.id, x.settled ? `${x.title} (settled)` : x.title]),
-    r.id,
-  )}</select>
- ${stamp(r.options.observer ? "connected board" : r.mode === "live" ? "live" : r.options.isDemo ? "demo" : "preview")}<span class="grow"></span>
- ${pick("Search  ·  Ctrl K", "search")}${pick("Health · " + esc(r.healthStatus), hasAuditorRole ? "auditor" : "consolidator", esc(r.healthStatus))}
- ${btn("Team brief", openBriefModal)}
- ${r.status === "completed" ? stamp("completed") : btn(r.paused ? "Resume" : "Pause", () => post(r.paused ? "resume" : "pause"))}
- ${needsUser ? (userAction.ctaTarget === "resume" ? btn("⚠ " + esc(userAction.ctaLabel), () => post("resume"), "primary") : userAction.ctaTarget === "pivot" ? btn("⚠ " + esc(userAction.ctaLabel), openPivotModal, "primary") : pick("⚠ " + esc(userAction.ctaLabel), userAction.ctaTarget, "primary")) : ""}
- ${btn(
-   sleepState?.armed ? "☾ Sleep armed" : "☾ Sleep when done",
-   toggleSleepWhenDone,
-   sleepState?.armed ? "warn" : "",
-   `title="${esc(sleepState?.armed ? sleepState.busyReason || "Will sleep this PC once all team work finishes (click to cancel)" : "Put this local PC to sleep once all active team work finishes")}"`,
- )}
- ${btn(
-   remoteState?.status === "running" ? "🌐 Live URL" : "🌐 Remote",
-   openRemoteModal,
-   remoteState?.status === "running" ? "mint" : "",
-   `title="${esc(remoteState?.publicUrl || "Expose HTTPS URL for your phone")}"`,
- )}
- ${btn("+ Explore idea", think)}
- ${btn("+ New run", newRun, "primary")}`;
-  $("#runs").onchange = (e) => {
-    selection = "thread";
-    navLayer = "detail";
-    load(e.target.value).catch(report);
-  };
-  $("#goals").innerHTML =
-    navLayer === "goals"
-      ? `<div class="nav-layer-goals">${heading(
-          "Goals",
-          btn("+ New", newRun, "flat", 'aria-label="New goal"'),
-        )}${
-          activeGoals
-            .map(
-              (x) =>
-                `<div class="row" style="gap:4px;align-items:stretch">${btn(
-                  `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">${x.traceabilityCount ? esc(x.traceabilityCount) : ""} ›</span></span>`,
-                  () => {
-                    selection = "thread";
-                    navLayer = "detail";
-                    return load(x.id);
-                  },
-                  "block flat grow" + (x.id === r.id ? " current" : ""),
-                )}${btn("✓", () => settleGoal(x, true), "flat", `aria-label="Settle ${esc(x.title)}" title="Settle goal (hide from sidebar, keep for analysis)"`)}</div>`,
-            )
-            .join("") || '<p class="small">No active goals.</p>'
-        }${
-          settledGoals.length
-            ? `<hr><details><summary>Settled goals (${settledGoals.length})</summary>${settledGoals
-                .map(
-                  (x) =>
-                    `<div class="row" style="gap:4px;align-items:stretch;margin-top:6px">${btn(
-                      `<span class="goal-item"><span>${esc(x.title)}</span><span class="goal-item-meta">›</span></span>`,
-                      () => {
-                        selection = "thread";
-                        navLayer = "detail";
-                        return load(x.id);
-                      },
-                      "block flat grow" + (x.id === r.id ? " current" : ""),
-                    )}${btn("↺", () => settleGoal(x, false), "flat", `aria-label="Reopen ${esc(x.title)}" title="Reopen goal"`)}</div>`,
-                )
-                .join("")}</details>`
-            : ""
-        }</div>`
-      : `<div class="nav-layer-detail"><div class="heading" style="margin-bottom:10px">${btn(
-          "← All goals",
-          () => {
-            navLayer = "goals";
-            render();
-          },
-          "flat nav-back",
-        )}${
-          r.settled
-            ? btn("↺ Reopen", () => settleGoal(r, false), "flat", 'title="Reopen settled goal"')
-            : btn("✓ Settle", () => settleGoal(r, true), "flat", 'title="Settle goal (hide from sidebar, keep for analysis)"')
-        }</div>
- ${pick(
-   `<b>${esc(r.title)}</b>${r.settled ? ' <small>(settled)</small>' : ""}<small style="display:block;margin-top:4px">${r.traceability.filter((t) => t.status === "proven").length} / ${r.traceability.length} proven${criteriaSync ? ` · v${esc(criteriaSync.version)}${criteriaSync.inSync ? "" : " ⚠"}` : ""} · Details ›</small>`,
-   "goal",
-   "block",
-   'style="background:#1b2929"',
- )}
- <hr>
- ${heading("Goal criteria", btn("+", () => criterion("goal"), "flat", 'aria-label="Add goal criterion"'))}
- ${
-   r.traceability
-     .map((t, i) => [t, i])
-     .filter(([t]) => t.tier === "goal")
-     .map(([t, i]) =>
-       pick(
-         stamp(t.status) + "<br>" + esc(t.title),
-         "criterion:" + i,
-         "block flat",
-       ),
-     )
-     .join("") ||
-   '<p class="small warn">No high-level goal criteria yet.</p>'
- }
- <hr>
- ${heading("Milestone checks", btn("+", () => criterion("milestone"), "flat", 'aria-label="Add milestone check"'))}
- ${
-   r.traceability
-     .map((t, i) => [t, i])
-     .filter(([t]) => t.tier !== "goal")
-     .map(([t, i]) =>
-       pick(
-         stamp(t.status) + "<br>" + esc(t.title),
-         "criterion:" + i,
-         "block flat",
-       ),
-     )
-     .join("") || '<p class="small">No milestone checks linked yet.</p>'
- }
- <hr>
- ${pick("Stop conditions", "guard", "block flat")}
- ${pick("Checkpoints", "checkpoints", "block flat")}</div>`;
-  const criteriaIssues = (teamAlignment?.issues || []).filter((i) =>
-    [
-      "criteria_director_desync",
-      "criteria_source_doc_drift",
-      "missing_goal_criteria",
-      "premature_interface_work",
-      "wip_limit_exceeded",
-      "unexpected_polling_schedule",
-    ].includes(i.code),
-  );
-  const userActionHero = needsUser
-    ? `<section class="user-action-hero" role="status" aria-live="assertive"><div class="user-action-top"><span class="user-action-eyebrow"><span class="beacon-dot" aria-hidden="true"></span>Waiting for you</span><small>${esc(r.title)}</small></div><h2>${esc(userAction.headline)}</h2><p>${esc(userAction.detail)}</p><div class="row">${
-        userAction.ctaTarget === "resume"
-          ? btn(esc(userAction.ctaLabel), () => post("resume"), "primary")
-          : userAction.ctaTarget === "pivot"
-            ? btn(esc(userAction.ctaLabel), openPivotModal, "primary")
-            : pick(esc(userAction.ctaLabel), userAction.ctaTarget, "primary")
-      }${
-        userAction.criterionId
-          ? btn("Solve in T3 ↗", () => solveInT3({ criterionId: userAction.criterionId }))
-          : ""
-      }${r.paused ? btn(userAction.kind === "pivot_required" ? "Continue patching (Resume)" : "Resume team", () => post("resume")) : ""}</div></section>`
-    : "";
-  const stageStripHtml = stageProgress?.stages?.length
-    ? `<section class="stage-strip" aria-label="Stage progression">${stageProgress.stages
-        .map((st) => {
-          const isCurrent = stageProgress.currentStage === st.id;
-          const cls = st.completed
-            ? "done"
-            : isCurrent
-              ? "active"
-              : st.unlocked
-                ? "unlocked"
-                : "locked";
-          const badge = st.completed
-            ? "✓ Proven"
-            : !st.unlocked
-              ? "🔒 Locked"
-              : isCurrent
-                ? "● Active Stage"
-                : "Unlocked";
-          const meta = st.goalTotal
-            ? `${st.goalProven}/${st.goalTotal} core goals`
-            : `${st.taskDone}/${st.taskTotal} tasks`;
-          return `<div class="stage-pill st-${cls}"><div class="row" style="justify-content:space-between;gap:6px"><b>${esc(st.label)}</b><small>${esc(badge)}</small></div><div class="row" style="justify-content:space-between;gap:6px;margin-top:4px"><small>${esc(meta)}</small>${
-            !st.unlocked
-              ? btn(
-                  "Unlock",
-                  () => unlockStage(st.id),
-                  "flat",
-                  'style="padding:2px 6px;font-size:11px" title="Unlock stage (Human Lead override if earlier criteria are unproven)"',
-                )
-              : ""
-          }</div></div>`;
-        })
-        .join("")}</section>`
-    : "";
-  $("#stage").innerHTML =
-    userActionHero +
-    stageStripHtml +
-    (r.paused && !needsUser
-      ? `<p class="warn">${esc(r.stopReason?.title || r.pausedReason || "Paused")} · ${pick("Review limits", "guard")}</p>`
-      : "") +
-    (criteriaIssues.length
-      ? `<div class="warn" style="padding:10px 12px;border:1px solid var(--amber);border-radius:8px;margin-bottom:12px"><b>Orchestration &amp; Stage Alerts</b>${criteriaIssues.map((i) => `<p class="small" style="margin:4px 0">${esc(i.message)}</p>`).join("")}<div class="row" style="margin-top:6px">${criteriaSync?.pendingDirectorSync || criteriaSync?.driftedDocs?.length ? btn("Mark synced & ack v" + esc(criteriaSync?.version ?? 0), () => post("criteria-ack", { actor: "user", refreshSourceDocs: true })) : ""}${criteriaIssues.some((i) => i.code === "missing_goal_criteria") ? btn("+ Add goal criterion", () => criterion("goal")) : ""}</div></div>`
-      : "") +
-    (r.status === "failed"
-      ? `<p class="failed">${esc(r.nodes[r.currentNode]?.error || "Execution failed")}</p>`
-      : "") +
-    heading(
-      "Team",
-      `<div class="row">${needsUser ? '<small class="dot warn">waiting for you</small>' : stamp(r.paused ? "paused" : r.status)}${pick(esc(guard.steersUsed) + " / " + esc(guard.steersMax) + " steers", "guard", "flat")}${pick(risks.length + " open risks", "risks", risks.length ? "warn" : "")}${btn("Pivot / Start Fresh", openPivotModal, "flat", 'title="Archive current approach and start clean Stage 1 prototype"')}</div>`,
-    ) +
-    renderTeamMap() +
-    heading("Roadmap") +
-    `<div class="board">${Object.entries(lanes)
-      .map(([k, label], i) => {
-        const cards = r.backlog.filter((b) => b.bucket === k);
-        return `<section class="lane" data-lane="${k}"><div class="heading"><h3 class="dot ${["blue", "", "warn", "mint"][i]}">${label} <small>${cards.length}</small></h3>${btn("+", () => task(k), "flat", 'aria-label="Add to ' + label + '"')}</div>
- ${cards
-   .map((b) => {
-     const checks = b.acceptanceCriteria || [],
-       pass = checks.filter((c) => c.status === "passed").length;
-     return pick(
-       `<span>${b.phase ? `<small class="stage-tag st-${esc(b.phase)}">${esc(b.phase)}</small> ` : ""}${esc(b.title)}</span><small>${esc(b.owner)}<b class="${checks.some((c) => c.status === "failed") ? "failed" : "mint"}">${checks.length ? pass + " / " + checks.length : ""}</b></small>${checks.length ? `<progress value="${pass}" max="${checks.length}"></progress>` : ""}`,
-       "task:" + b.id,
-       "block task",
-       'draggable="true" data-id="' + esc(b.id) + '"',
-     );
-   })
-   .join("")}</section>`;
+
+function renderDecisions() {
+  const { run } = state;
+  if (!run || run.legacy || run.settled || run.status === "paused") return patch($("#decisions"), "");
+  const open = run.decisions.filter((d) => d.status === "open").sort((a, b) => b.blocking - a.blocking);
+  const relayed = run.decisions.filter((d) => d.via === "chat" && d.status === "answered" && Date.now() - Date.parse(d.answeredAt) < 864e5);
+  patch(
+    $("#decisions"),
+    open
+      .map((d) => {
+        const sub = run.submissions.find((s) => s.id === d.submissionId);
+        const shown = d.kind !== "ready" ? [] : [...new Map(run.outcomes.flatMap((o) => run.submissions.find((s) => s.id === o.proof?.submissionId)?.artifacts.filter((a) => o.proof.artifactIds.includes(a.id)) || []).map((a) => [a.id, a])).values()];
+        const weak = d.kind === "ready" ? run.outcomes.filter((o) => o.weakReason) : [];
+        return `<article class="decision"><h2>${esc(d.title)}</h2>
+          ${d.disputed ? '<p class="muted">You took back the relayed answer, so this is open again.</p>' : ""}
+          ${d.detail ? `<p class="prose">${esc(d.detail)}</p>` : ""}
+          ${d.proposal ? proposal(d) : ""}
+          ${d.kind === "judge" && sub ? `${evidence(sub.artifacts)}<p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>` : ""}
+          ${d.kind === "ready" && sub ? `<p>Accepting covers commit ${commit(sub.commit)}, with the evidence for every outcome below.</p>${evidence(shown)}` : ""}
+          ${weak.length ? `<p>${plural(weak.length, "outcome")} rest${weak.length === 1 ? "s" : ""} on weaker proof. ${esc(weak[0].weakReason)}</p>` : ""}
+          <div class="options">${d.options
+            .map((o) => `<button data-do="answer" data-id="${esc(d.id)}" data-choice="${esc(o.id)}" data-needs="${o.needsText ? 1 : ""}" data-key="${esc(d.id + o.id)}" class="${o.id === d.recommended ? "recommended" : ""}"><span>${esc(o.label)}${o.id === d.recommended ? ' <em>Recommended</em>' : ""}</span><small>${esc(o.effect)}</small></button>`)
+            .join("")}</div>
+          <label class="note-field">Add a note<textarea rows="2" data-draft="note-${esc(d.id)}" data-key="note-${esc(d.id)}" placeholder="${d.options.some((o) => o.needsText) ? "Needed if you want changes" : "Optional"}"></textarea></label>
+          ${d.blocking ? "" : '<p class="muted">The team keeps working while this waits.</p>'}</article>`;
       })
-      .join("")}</div>`;
-  const panel = $("#inspector"),
-    scroll = panel.scrollTop,
-    query = $("#q")?.value;
-  panel.innerHTML = inspect();
-  panel.scrollTop = scroll;
-  if (selection === "search") search(query);
-}
-function roleState(key) {
-  const activities = Object.values(r.activity || {})
-    .filter((a) => a.role === key)
-    .map((a) => ({
-      role: a.role,
-      model: a.model,
-      state: a.state,
-      text: a.work,
-    }));
-  const members = (r.teamMembers || []).filter(
-    (m) => m.role === key && m.status !== "retired",
+      .join("") +
+      relayed
+        .map((d) => `<p class="relayed">An agent passed on your answer to "${esc(d.title)}": <b>${esc(d.options.find((o) => o.id === d.choice)?.label)}</b>. It quoted you: “${esc(d.quote)}” <button class="quiet" data-do="dispute" data-id="${esc(d.id)}" data-key="dispute-${esc(d.id)}">I did not say that</button></p>`)
+        .join(""),
   );
-  const latest =
-    activities.find((x) => ["running", "blocked", "waiting"].includes(x.state)) ||
-    activities.at(-1);
-  const states = steps[key].map((k) => r.nodes[k].status);
-  const memberActive = members.some((m) => m.status === "active");
-  const state = r.paused
-    ? "paused"
-    : key === "auditor"
-      ? r.auditorRunning
-        ? "running"
-        : r.healthStatus
-      : states.find((s) =>
-          ["running", "waiting_human", "failed"].includes(s),
-        ) ||
-        latest?.state ||
-        (memberActive && key === "director" ? "active" : null) ||
-        states.find((s) => s === "passed") ||
-        "idle";
-  return { state, statuses: activities, latest, members };
 }
-function renderTeamMap() {
-  const roleKeys =
-    Array.isArray(tpl?.roleOrder) && tpl.roleOrder.length
-      ? tpl.roleOrder.filter((k) => Boolean(spec?.[k]))
-      : ["director", "auditor", "thinking", "consolidator", "harness", "worker"].filter(
-          (k) => Boolean(spec?.[k]),
-        );
-  const isFourRole = roleKeys.length === 4;
-  const rs = Object.fromEntries(roleKeys.map((k) => [k, roleState(k)]));
-  const links = isFourRole
-    ? [
-        { a: "director", b: "consolidator", x: 50, y: 24, d: "M 32 24 L 68 24" },
-        { a: "director", b: "worker", x: 50, y: 50, d: "M 34 32 L 66 68" },
-        { a: "consolidator", b: "worker", x: 75, y: 50, d: "M 75 36 L 75 64" },
-        { a: "harness", b: "worker", x: 50, y: 76, d: "M 32 76 L 68 76" },
-      ]
-    : [
-        { a: "director", b: "auditor", x: 50, y: 16, d: "M 32 16 L 68 16" },
-        { a: "director", b: "thinking", x: 25, y: 33, d: "M 25 26 L 25 41" },
-        { a: "thinking", b: "consolidator", x: 50, y: 50, d: "M 32 50 L 68 50" },
-        { a: "auditor", b: "consolidator", x: 75, y: 33, d: "M 75 26 L 75 41" },
-        { a: "consolidator", b: "worker", x: 75, y: 67, d: "M 75 59 L 75 74" },
-        { a: "harness", b: "worker", x: 50, y: 84, d: "M 32 84 L 68 84" },
-      ];
-  const wireClass = (a, b) => {
-    if (r.paused || !rs[a] || !rs[b]) return "";
-    const sa = rs[a].state,
-      sb = rs[b].state;
-    if (sa === "running" || sb === "running") return "active";
-    if (
-      ["waiting_human", "pending review", "blocked"].includes(sa) ||
-      ["waiting_human", "pending review", "blocked"].includes(sb)
-    )
-      return "warn";
-    return "";
+
+const NEWS = new Set(["agreed", "check_failed", "judged", "risk", "risk_resolved", "paused", "resumed", "builder_changed", "fresh_start", "explore", "answered", "submitted", "disputed", "accepted"]);
+
+function renderDigest() {
+  const { run } = state;
+  if (!run || run.legacy) return patch($("#digest"), "");
+  const since = state.since[run.id];
+  const judged = run.events.findLast((e) => ["judged", "check_failed"].includes(e.type))?.at || "";
+  const news = run.events.filter((e) => (e.type !== "submitted" || e.at > judged) && NEWS.has(e.type) && (e.by !== "lead" || e.type === "fresh_start") && (!since || e.at > since)).reverse();
+  if (!news.length) return patch($("#digest"), "");
+  const shown = state.allNews ? news : news.slice(0, 5);
+  patch(
+    $("#digest"),
+    `<h2>${since ? `Since you were here, ${ago(since)}` : "So far"}</h2>
+     <ul class="news">${shown.map((e) => `<li>${when(e.at)}<span>${esc(clip(e.text, 260))}${e.by === "relayed" ? " (relayed from chat)" : ""} ${threadLink(e.link, "Open thread")}</span></li>`).join("")}</ul>
+     ${news.length > shown.length ? `<button class="quiet" data-do="all-news" data-key="all-news">Show ${news.length - shown.length} more</button>` : ""}`,
+  );
+}
+
+function outcomeLine(o) {
+  if (o.status === "proven")
+    return `Confirmed on ${commit(o.proof.commit) || "the submitted files"} by ${{ lead: "you", check: "the agreed check" }[o.proof.by] || esc(o.proof.model)}, ${ago(o.proof.at)}${o.weakReason ? ". Weaker proof" : ""}`;
+  if (o.status === "recheck") return `Needs another look. ${esc(o.staleReason)}`;
+  if (o.locked && !o.finding) return "Counts only once everything above is proven";
+  if (o.status === "claimed") return "Marked done by the team itself";
+  if (o.finding) return `${o.status === "failed" ? "Did not hold up" : "Not settled"}. ${esc(clip(o.finding, 220))}`;
+  return "Not proven yet";
+}
+
+function renderOutcomes() {
+  const { run } = state;
+  if (!run?.outcomes.length || (!run.legacy && !run.agreedAt)) return patch($("#outcomes"), "");
+  const stages = Object.keys(STAGES).filter((s) => run.outcomes.some((o) => o.stage === s));
+  const proven = run.outcomes.filter((o) => o.status === "proven").length;
+  const words = { proven: "Proven", failed: "Did not hold up", recheck: "Needs another look", unproven: "Not proven", claimed: "Self-reported", locked: "Not started" };
+  patch(
+    $("#outcomes"),
+    `<div class="heading"><h2>What counts as done</h2>${run.legacy ? "" : `<span class="muted">${proven} of ${run.outcomes.length} proven</span>`}</div>
+     ${stages
+       .map(
+         (stage) =>
+           `${stages.length > 1 && !run.legacy ? `<h3>${STAGES[stage]}</h3>` : ""}${run.outcomes
+             .filter((o) => o.stage === stage)
+             .map((o) => {
+               const look = o.locked && o.status === "unproven" ? "locked" : o.status;
+               const review = run.reviews?.findLast((r) => (run.legacy || r.attempt === run.attempts.length) && r.findings.some((f) => f.outcomeId === o.id));
+               const finding = review?.findings.find((f) => f.outcomeId === o.id);
+               const sub = run.submissions?.find((s) => s.id === review?.submissionId);
+               const files = sub?.artifacts.filter((a) => (finding.artifactIds.length ? finding.artifactIds : sub.claims.find((c) => c.outcomeId === o.id).artifactIds).includes(a.id)) || [];
+               const thumb = files.findLast((a) => isImage(a.file));
+               return `<details class="outcome is-${look}" data-key="outcome-${esc(o.id)}"><summary>${icon(look, words[look])}<span class="grow"><b>${esc(o.title)}</b><small>${outcomeLine(o)}</small></span>${thumb ? `<img src="${evidenceUrl(thumb.file)}" alt=""/>` : ""}</summary>
+                 <div><dl><dt>Shown by</dt><dd>${esc(o.check)}</dd>${o.falsifier ? `<dt>Not done if</dt><dd>${esc(o.falsifier)}</dd>` : ""}
+                 ${finding ? `<dt>${{ lead: "You saw", check: "The check showed" }[review.by] || "The critic saw"}</dt><dd>${esc(finding.observation)}</dd>${finding.triedToBreak ? `<dt>Tried to break it</dt><dd>${esc(finding.triedToBreak)}</dd>` : ""}` : o.legacy || (run.legacy && o.finding) ? `<dt>Note</dt><dd>${esc(o.finding)}</dd>` : ""}
+                 ${o.weakReason ? `<dt>Weaker proof</dt><dd>${esc(o.weakReason)}</dd>` : ""}
+                 ${o.scope?.length ? `<dt>Rechecked when</dt><dd>${o.scope.map((s) => `<code>${esc(s)}</code>`).join(" ")} change${o.scope.length === 1 ? "s" : ""}</dd>` : ""}</dl>
+                 ${evidence(files)}${review?.link ? threadLink(review.link, "Open the critic's thread") : ""}</div></details>`;
+             })
+             .join("")}`,
+       )
+       .join("")}
+     ${lastSubmission()}`,
+  );
+}
+
+function lastSubmission() {
+  const sub = state.run.submissions?.at(-1);
+  if (!sub) return "";
+  const review = state.run.reviews.find((r) => r.submissionId === sub.id);
+  const check = !sub.check ? "The agreed check is running." : { passed: `The agreed check passed in ${Math.max(1, sub.check.seconds)} s.`, failed: "The agreed check failed.", blocked: "Studio could not run the agreed check.", none: "There is no automatic check." }[sub.check.status];
+  return `<details class="submission" data-key="submission"><summary>Latest submission ${commit(sub.commit)}, ${ago(sub.at)}${!state.run.legacy && sub.attempt !== state.run.attempts.length ? ", from the earlier approach" : ""}. ${check}</summary>
+    <div><p class="prose">${esc(sub.summary)}</p><p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>${sub.checkTouched?.length ? `<p><b>This change edits tests or files the check runs</b>, so a pass proves less: ${sub.checkTouched.slice(0, 5).map((f) => `<code>${esc(f)}</code>`).join(", ")}</p>` : ""}${review?.biggestProblem ? `<p><b>Biggest problem, per the critic.</b> ${esc(review.biggestProblem)}</p>` : ""}${sub.check?.tail ? `<pre>${esc(sub.check.tail)}</pre>` : ""}${evidence(sub.artifacts)}</div></details>`;
+}
+
+function renderTeam() {
+  const { run, config } = state;
+  if (!run || run.legacy) return patch($("#team"), "");
+  const builder = run.members.find((m) => m.role === "builder" && !m.leftAt);
+  const scouts = run.members.filter((m) => m.role === "scout" && !m.leftAt);
+  const sub = run.submissions.at(-1);
+  const active = run.tasks.find((t) => t.kind === "build" && t.status === "active");
+  const stopped = ["paused", "done"].includes(run.status);
+  const asked = !stopped && run.decisions.some((d) => d.status === "open" && d.blocking);
+  const turn = stopped ? "" : asked ? "lead" : sub?.status === "checking" ? "check" : sub?.status === "review" ? "critic" : "builder";
+  const last = run.reviews.findLast((r) => r.by === "critic" && r.attempt === run.attempts.length);
+  const quiet = builder?.quietUntil && Date.parse(builder.quietUntil) > Date.now();
+  const node = (id, name, who, now, foot = "") =>
+    `<li class="${turn === id ? "turn" : ""}"><b>${name}</b><small>${esc(who)}</small><p>${now}</p><footer>${foot}</footer></li>`;
+  patch(
+    $("#team"),
+    `<div class="heading"><h2>Team</h2><span class="muted">${{ lead: "Your turn", check: "Studio's turn", critic: "The critic's turn", builder: "The builder's turn" }[turn] || (run.status === "done" ? "Finished" : "Stopped")}</span></div>
+     <ol class="map ${run.team}">
+      ${node("builder", "Builder", builder?.model || config.builder || "Any model", turn === "builder" ? esc(active?.title || builder?.doing || (run.agreedAt ? "Choosing the next step" : "Drafting outcomes")) : "Waiting", builder ? `<span>${run.silent ? "Quiet since" : "Last seen"} ${ago(builder.lastSeenAt)}${quiet ? ", long job announced" : ""}</span>${threadLink(builder.link, "Open thread")}` : "<span>Not connected yet</span>")}
+      ${node("check", "Agreed check", run.checkCommand ? "Run by Studio" : "None agreed", run.checkCommand ? (turn === "check" ? "Running" : sub?.check ? { passed: "Last one passed", failed: "Last one failed", blocked: "Could not run", none: "Not used" }[sub.check.status] : "Runs on each submission") : "The critic judges alone")}
+      ${run.team === "solo" ? "" : node("critic", "Critic", (turn === "critic" && sub.criticModel) || last?.model || config.critic || "Any model", turn === "critic" ? (sub.openedAt ? "Reading the evidence" : "Starting") : last ? (last.biggestProblem ? `Last found: ${esc(clip(last.biggestProblem, 110))}` : "Last one held up") : "Starts fresh for each submission", `<span>${turn === "critic" ? "" : last ? ago(last.at) : ""}</span>${threadLink(turn === "critic" ? sub.criticLink : last?.link, "Open thread")}`)}
+      ${node("lead", "You", run.team === "solo" ? "Judge and lead" : "Lead", asked ? "A decision is waiting above" : "Nothing needed")}
+     </ol>
+     ${scouts.length ? `<p class="scouts">Looking things up in parallel: ${scouts.map((s) => `${esc(s.doing)} ${s.link ? threadLink(s.link, "Open") : ""}`).join("; ")}</p>` : ""}
+     ${run.criticPlan?.sameFamily && run.team !== "solo" ? '<p class="muted">The critic is set to the same model family as the builder. A different one catches more.</p>' : ""}`,
+  );
+}
+
+function renderWork() {
+  const { run } = state;
+  if (!run?.tasks.length) return patch($("#work"), "");
+  const title = (id) => run.tasks.find((t) => t.id === id)?.title || id;
+  const card = (t) => {
+    const waits = (t.dependsOn || []).filter((d) => run.tasks.find((x) => x.id === d)?.status !== "done");
+    const goals = (t.outcomeIds || []).map((id) => run.outcomes.find((o) => o.id === id)?.title).filter(Boolean);
+    return `<details class="task" data-key="task-${esc(t.id)}"><summary>${esc(t.title)}${t.kind === "scout" ? "<small>Read-only lookup</small>" : ""}${waits.length ? `<small>After ${esc(waits.map(title).join(", "))}</small>` : ""}</summary><div>${t.doneWhen ? `<p>Done when: ${esc(t.doneWhen)}</p>` : ""}${goals.length ? `<p>For: ${esc(goals.join("; "))}</p>` : ""}${t.note ? `<p class="prose">${esc(t.note)}</p>` : ""}</div></details>`;
   };
-  return `<div class="map${isFourRole ? " map-4" : ""}"><svg class="map-wires" viewBox="0 0 100 100" preserveAspectRatio="none">${links
-    .map(
-      (l) =>
-        `<path class="wire ${wireClass(l.a, l.b)}" d="${l.d}" vector-effect="non-scaling-stroke"/>`,
-    )
-    .join("")}</svg>${roleKeys.map((k) => roleCard(k, rs[k])).join("")}
- ${links
-   .filter((l) => spec?.[l.a] && spec?.[l.b])
-   .map((l) => {
-     const wc = wireClass(l.a, l.b);
-     return pick(
-       wc === "active" ? "● ↔" : "↔",
-       "pair:" + l.a + ":" + l.b,
-       "edge" + (wc === "active" ? " flowing" : wc === "warn" ? " warn" : ""),
-       `style="left:${l.x}%;top:${l.y}%" title="${esc(spec[l.a].label + " ↔ " + spec[l.b].label)}"`,
-     );
-   })
-   .join("")}</div>`;
-}
-function renderArtifacts(artifacts) {
-  if (!Array.isArray(artifacts) || !artifacts.length) return "";
-  return `<div class="artifact-grid">${artifacts
-    .map((a) => {
-      const href = `/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent(a.path)}`;
-      if (a.kind === "image") {
-        return `<figure class="artifact-card"><a href="${esc(href)}" target="_blank" rel="noreferrer"><img src="${esc(href)}" alt="${esc(a.label || a.path)}" loading="lazy" /></a><figcaption>${esc(a.label || a.path)}</figcaption></figure>`;
-      }
-      return `<a class="artifact-link" href="${esc(href)}" target="_blank" rel="noreferrer">📄 ${esc(a.label || a.path)}</a>`;
-    })
-    .join("")}</div>`;
-}
-function roleCard(key, info = roleState(key)) {
-  const member = spec[key],
-    { state, statuses, latest } = info;
-  const cssState = state.replaceAll(" ", "-");
-  const statusBadge =
-    state === "running"
-      ? `<span class="role-status-pill mint"><span class="role-spinner" aria-hidden="true"></span>Working</span>`
-      : stamp(state === "unknown" ? "on request" : state);
-  const workLines = statuses
-    .filter(
-      (x) =>
-        x === latest || ["running", "waiting", "blocked"].includes(x.state),
-    )
-    .slice(0, 2);
-  const workHtml = workLines.length
-    ? workLines
-        .map(
-          (x) =>
-            `<p class="role-work">${workLines.length > 1 ? esc(x.model) + " · " : ""}${esc(x.text)}</p>`,
-        )
-        .join("")
-    : `<p class="role-work" style="color:var(--muted)">${esc(member.summary?.slice(0, 92) || "Standby")}</p>`;
-  return pick(
-    `<div class="row">${statusBadge}<small>${esc(latest?.model || member.model)}</small></div><b>${esc(member.label)}</b>${workHtml}`,
-    key,
-    `role st-${cssState}`,
+  const lanes = [["active", "Now"], ["next", "Next"], ["done", "Done"], ["parked", "Parked"]].filter(([s]) => s !== "parked" || run.tasks.some((t) => t.status === s));
+  patch(
+    $("#work"),
+    `<div class="heading"><h2>Work</h2>${run.legacy ? "" : '<span class="muted">The builder\'s own list. Only outcomes above count as proof.</span>'}</div>
+     <div class="board">${lanes
+       .map(([s, label]) => {
+         const items = run.tasks.filter((t) => t.status === s);
+         if (s === "done") items.reverse();
+         return `<section><h3>${label} <span class="muted">${items.length || ""}</span></h3>${items.slice(0, 6).map(card).join("") || '<p class="muted">Nothing</p>'}${items.length > 6 ? `<details data-key="lane-${s}"><summary class="muted">${items.length - 6} more</summary>${items.slice(6).map(card).join("")}</details>` : ""}</section>`;
+       })
+       .join("")}</div>`,
   );
 }
-function reportFeed() {
-  const rows = r.directorReports || [];
-  return (
-    rows
-      .map(
-        (x, i) =>
-          `<article class="event ${x.author === "user" ? "user" : "director"}${i === 0 ? " latest" : ""}"><div class="row" style="justify-content:space-between;gap:6px"><h3>${esc(x.author === "user" ? "You" : spec.director?.label || "Director")}</h3>${i === 0 ? '<span class="latest-pill">Latest</span>' : ""}</div><time>${time(x.at)}${x.model && x.author !== "user" ? " · " + esc(x.model) : ""}</time><p>${esc(x.text)}</p></article>`,
-      )
-      .join("") ||
-    "<p class=\"small\">No short reports posted yet. The top-level model posts brief checkpoint updates in its main thread.</p>"
+
+function renderRisks() {
+  const { run } = state;
+  const open = run?.risks.filter((r) => r.status !== "resolved") || [];
+  const done = run?.risks.filter((r) => r.status === "resolved") || [];
+  if (!open.length && !done.length) return patch($("#risks"), "");
+  patch(
+    $("#risks"),
+    `<h2>Risks</h2><ul class="risks">${open.map((r) => `<li><b>${esc(r.title)}</b><p>${esc(r.plan)}</p>${run.legacy || run.settled ? "" : `<button class="quiet" data-do="explore" data-text="${esc(`How should we handle this risk? ${r.title}. Current plan: ${r.plan}`)}" data-key="risk-${esc(r.id)}">Work through it in T3</button>`}</li>`).join("") || '<li class="muted">None open</li>'}</ul>
+     ${done.length ? `<details data-key="risks-done"><summary class="muted">${done.length} resolved</summary><ul class="risks">${done.map((r) => `<li><b>${esc(r.title)}</b><p>${esc(r.resolution)}</p></li>`).join("")}</ul></details>` : ""}`,
   );
 }
-function toT3Href(raw) {
-  if (!raw) return "";
-  const str = String(raw).trim();
-  const md = str.match(/\((t3-thread:\/\/v2\/([^/]+)\/([^)]+))\)/);
-  if (md)
-    return (
-      "t3code://threads/" +
-      encodeURIComponent(md[2]) +
-      "/" +
-      encodeURIComponent(md[3])
-    );
-  const direct = str.match(/^t3-thread:\/\/v2\/([^/]+)\/(.+)$/);
-  if (direct)
-    return (
-      "t3code://threads/" +
-      encodeURIComponent(direct[1]) +
-      "/" +
-      encodeURIComponent(direct[2])
-    );
-  const mdCode = str.match(/\((t3code:\/\/[^)]+)\)/);
-  if (mdCode) return mdCode[1];
-  return /^(https?:|t3code:)\/\//.test(str) ? str : "";
-}
-function link(url) {
-  const href = toT3Href(url);
-  return href
-    ? `<a href="${esc(href)}" rel="noreferrer" target="_blank">Open thread ↗</a>`
-    : "";
-}
-const details = (label, data) =>
-  data
-    ? `<details><summary>${esc(label)}</summary><pre>${esc(JSON.stringify(data, null, 2))}</pre></details>`
-    : "";
-function inspect() {
-  const [kind, id, other] = selection.split(":");
-  const directorMember = (r.teamMembers || []).find(
-    (m) => m.role === "director" && m.status !== "retired",
-  );
-  const mainThreadLink =
-    r.context?.controlThreadLink || directorMember?.link || null;
-  if (kind === "thread" || kind === "history" || kind === "pair")
-    return (
-      heading(
-        kind === "pair" ? "Team channel" : "Main thread",
-        `<div class="row">${link(mainThreadLink)}${mainThreadLink && cfg.orchestrator?.available ? btn("Sync", () => post("sync-reports"), "flat", 'title="Sync latest messages from main thread"') : ""}${btn("+ Note", addReport, "flat", 'title="Add short report or note"')}</div>`,
-      ) +
-      (kind === "pair"
-        ? `<p>${esc(spec[id].label)} ↔ ${esc(spec[other].label)}</p>`
-        : `<small>Short reports from the top-level model · Main conversation between you and the team</small>`) +
-      "<hr>" +
-      reportFeed()
-    );
-  if (kind === "goal") {
-    const contract = r.context?.contract || null;
-    const provenCount = r.traceability.filter((t) => t.status === "proven").length;
-    const riskCount = r.traceability.filter((t) => t.status === "risk").length;
-    const docs = criteriaSync?.sourceDocs || [];
-    return (
-      heading(
-        r.title,
-        `<div class="row">${link(mainThreadLink)}${
-          r.settled
-            ? btn("↺ Reopen", () => settleGoal(r, false), "flat")
-            : btn("✓ Settle", () => settleGoal(r, true), "flat")
-        }</div>`,
-      ) +
-      `<small>${esc(tpl.name)} · ${esc(r.profile)} · ${provenCount}/${r.traceability.length} proven${riskCount ? ` · ${riskCount} at risk` : ""}${criteriaSync ? ` · criteria v${esc(criteriaSync.version)}` : ""}</small>` +
-      `<p style="margin-top:12px;color:#e4ecf4">${esc(r.goal)}</p>` +
-      (docs.length
-        ? `<hr><h3>Linked design docs</h3>${docs.map((d) => `<p class="small">${esc(d.path)}</p>`).join("")}`
-        : "") +
-      (contract?.invariants?.length
-        ? `<hr><details open><summary>Invariants (${contract.invariants.length})</summary>${contract.invariants.map((x) => `<p class="small">• ${esc(x)}</p>`).join("")}</details>`
-        : "") +
-      (contract?.outOfScope?.length
-        ? `<details><summary>Out of scope (${contract.outOfScope.length})</summary>${contract.outOfScope.map((x) => `<p class="small">• ${esc(x)}</p>`).join("")}</details>`
-        : "") +
-      "<hr>" +
-      pick("← Back to Main thread", "thread", "block")
-    );
-  }
-  if (kind === "search")
-    return (
-      heading("Find anything") +
-      '<input id="q" placeholder="Search roles, tasks, checks…" aria-label="Search"><div id="results"></div>'
-    );
-  if (kind === "guard")
-    return (
-      heading("Stop conditions") +
-      `<p>${guard.steersUsed} of ${guard.steersMax} steers</p><p>${Math.round(guard.minutesUsed)} of ${guard.minutesMax} active minutes</p><p>${esc(r.stopReason?.detail)}</p>` +
-      btn(
-        tpl.humanReviewAction || "Freeze for review",
-        () => post("freeze-review"),
-        "block",
-      ) +
-      btn(
-        "Extend by 10 steers and 60 min · Resume",
-        () => post("extend-budget"),
-        "block",
-      )
-    );
-  if (kind === "checkpoints")
-    return (
-      heading("Checkpoints") +
-      "<p>Rewind restores workflow state. Files and external threads stay unchanged.</p>" +
-      r.history
-        .map((h) =>
-          btn(
-            esc(h.label) + "<br>" + time(h.at),
-            () => {
-              if (
-                confirm(
-                  "Restore this checkpoint and discard later workflow checkpoints?",
-                )
-              )
-                return post("rewind", { checkpointIndex: h.index });
-            },
-            "block",
-            r.paused ? "" : "disabled",
-          ),
-        )
-        .join("") +
-      (r.paused ? "" : "<small>Pause before rewinding.</small>")
-    );
-  if (kind === "gate" && r.status !== "waiting_human")
-    return heading("Decision recorded") + reportFeed();
-  if (kind === "gate") {
-    const design = r.currentNode === "gate_design";
-    return (
-      heading(design ? "Approve brief" : tpl.humanReviewLabel) +
-      `<pre>${esc(JSON.stringify(design ? r.context.contract : r.context.deliveryResult, null, 2))}</pre>` +
-      btn(
-        design ? "Approve" : "Accept",
-        () => post("gate", { action: design ? "approve" : "accept" }),
-        "primary",
-      ) +
-      btn("Request changes", () =>
-        ask("Request changes", field("notes", "Feedback"), (data) =>
-          post("gate", { action: design ? "revise" : "feedback", ...data }),
-        ),
-      )
-    );
-  }
-  if (kind === "risks")
-    return (
-      heading("Risk register", btn("+ Risk", risk)) +
-      r.risks
-        .map(
-          (x) =>
-            `<hr><h3>${esc(x.title)}</h3><small>${esc(x.severity)} · ${esc(x.owner)}</small><p>${esc(x.detail)}</p>` +
-            choices(
-              {
-                open: "Open",
-                investigating: "Investigate",
-                mitigating: "Mitigate",
-                resolved: "Resolved",
-              },
-              x.status,
-              (status) =>
-                ask(
-                  "Update risk",
-                  field("resolutionNote", "Evidence or next step"),
-                  (data) => post("risks", { ...x, status, ...data }),
-                ),
-            ) +
-            (x.history || [])
-              .map(
-                (h) =>
-                  `<p class="small">${time(h.at)} · ${esc(h.status)}<br>${esc(h.note)}</p>`,
-              )
-              .join("") +
-            `<div class="row" style="margin-top:8px">${
-              x.solvingThread?.link
-                ? `<a href="${esc(toT3Href(x.solvingThread.link))}" rel="noreferrer" target="_blank" class="primary">Open solving session in T3 ↗</a>`
-                : btn("Solve in T3 ↗", () => solveInT3({ riskId: x.id }), "primary")
-            }${
-              x.linkedTaskId
-                ? pick("View linked task", "task:" + x.linkedTaskId)
-                : btn("Create mitigation task", () => mitigate(x))
-            }</div>`,
-        )
-        .join("")
-    );
-  if (kind === "criterion") {
-    const c = r.traceability[id];
-    if (!c) return "";
-    const tier = c.tier === "goal" ? "goal" : "milestone";
-    const openRisks = (r.risks || []).filter((x) => x.status !== "resolved");
-    const explicitIds = new Set(c.linkedRiskIds || []);
-    const words = `${c.title} ${c.rule} ${c.check}`
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 4);
-    const matchedRisks = openRisks.filter(
-      (rk) =>
-        explicitIds.has(rk.id) ||
-        rk.linkedCriterionId === c.id ||
-        words.some((w) =>
-          `${rk.title} ${rk.detail}`.toLowerCase().includes(w),
-        ),
-    );
-    const riskBox =
-      c.status === "risk" || c.riskReason
-        ? `<div class="warn" style="margin:12px 0;padding:12px;border:1px solid #ff979966;border-radius:9px;background:rgba(255,151,153,0.08)"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b class="failed">⚠ Needs your input</b></div><p style="margin:0;color:#f3e1e1">${c.riskReason ? esc(c.riskReason) : "Flagged at risk without an AI explanation yet. Check related open risks below."}</p>${
-            matchedRisks.length
-              ? `<hr style="margin:10px 0"><small>Related open risks (${matchedRisks.length})</small>${matchedRisks
-                  .map(
-                    (rk) =>
-                      `<p class="small" style="margin:6px 0 0"><b class="${rk.severity === "high" ? "failed" : "warn"}">${esc(rk.severity)}</b> · ${esc(rk.title)}${rk.detail ? `<br><span style="color:var(--muted)">${esc(rk.detail)}</span>` : ""}</p>`,
-                  )
-                  .join("")}`
-              : ""
-          }<div class="row" style="margin-top:10px">${
-            c.solvingThread?.link
-              ? `<a href="${esc(toT3Href(c.solvingThread.link))}" rel="noreferrer" target="_blank" class="primary">Open solving session in T3 ↗</a>`
-              : btn("Solve in T3 ↗", () => solveInT3({ criterionId: c.id }), "primary")
-          }${openRisks.length ? pick(`Open risk register (${openRisks.length})`, "risks") : ""}</div></div>`
-        : "";
-    return (
-      heading(c.title) +
-      `<small>${tier === "goal" ? "High-level goal outcome" : "Milestone / task check"}${c.phase ? ` · Stage: ${esc(c.phase)}` : ""}</small>` +
-      choices(
-        { goal: "Goal outcome", milestone: "Milestone check" },
-        tier,
-        (nextTier) => post("link-thread", { ...c, tier: nextTier }),
-      ) +
-      riskBox +
-      `<p>${esc(c.rule)}</p><h3>Success check</h3><p>${esc(c.check)}</p>` +
-      (c.falsifier
-        ? `<h3>Falsifier (degenerate failure to rule out)</h3><p class="warn">${esc(c.falsifier)}</p>`
-        : `<p class="small warn">No falsifier defined yet — add one so loose metrics cannot pass a broken system.</p>`) +
-      (c.evidence
-        ? `<h3>Observed evidence</h3><p class="mint">${esc(c.evidence)}</p>`
-        : "") +
-      renderArtifacts(c.artifacts) +
-      choices(
-        { open: "Open", testing: "Testing", risk: "Risk", proven: "Proven" },
-        c.status,
-        (status) => {
-          if (status === "proven" && tier === "goal" && (!c.evidence || !c.falsifier)) {
-            return ask(
-              "Verify goal criterion",
-              field("evidence", "Observed whole-artifact / trajectory evidence") +
-                (!c.falsifier ? field("falsifier", "Falsifier ruled out") : ""),
-              (d) => post("link-thread", { ...c, tier, status, ...d }),
-            );
-          }
-          return post("link-thread", { ...c, tier, status });
-        },
-      ) +
-      "<hr>" +
-      link(c.link)
-    );
-  }
-  if (kind === "task") {
-    const b = r.backlog.find((x) => "task:" + x.id === selection);
-    if (!b) return "Task unavailable";
-    return (
-      heading(b.title) +
-      `<p>${esc(b.notes)}</p><p>${esc(b.owner)} · ${link(b.sourceLink)}</p>` +
-      choices(lanes, b.bucket, (k) => move(b, k)) +
-      "<hr>" +
-      heading(
-        "Acceptance",
-        btn("+ Check", () =>
-          ask("New check", field("text", "Pass condition"), (d) =>
-            post("task-criterion", { taskId: b.id, ...d }),
-          ),
-        ),
-      ) +
-      (b.acceptanceCriteria || [])
-        .map(
-          (c) =>
-            `<p>${esc(c.text)}</p>` +
-            choices(
-              { pending: "Pending", passed: "Pass", failed: "Fail" },
-              c.status,
-              (status) =>
-                post("task-criterion", {
-                  taskId: b.id,
-                  criterionId: c.id,
-                  status,
-                }),
-            ) +
-            `<small>${esc(c.evidence)}</small><hr>`,
-        )
-        .join("") +
-      r.risks
-        .filter((x) => x.linkedTaskId === b.id)
-        .map((x) => pick(esc(x.title), "risks", "block warn"))
-        .join("")
-    );
-  }
-  const s = spec[kind];
-  if (!s) return "";
-  const audit = r.healthAudits.at(-1);
-  const latestCritic = (r.criticReviews || []).at(-1);
-  const memberLinks = (r.teamMembers || [])
-    .filter((m) => m.role === kind && m.status !== "retired" && m.link)
-    .map((m) => link(m.link));
-  const stepLinks = (steps[kind] || [])
-    .flatMap((k) => r.nodes[k]?.threads || [])
-    .map((t) => link(t.link));
-  const threadLinks = [...new Set([...memberLinks, ...stepLinks])].filter(Boolean);
-  const roleFacts = Object.values(r.activity || {}).filter((a) => a.role === kind);
-  return (
-    heading(s.label) +
-    `<p>${esc(s.summary)}</p><small>${esc(s.model)} · ${esc(s.effort)}</small>` +
-    (kind === "consolidator" && latestCritic
-      ? `<div class="critic-box"><div class="row" style="justify-content:space-between"><b>Latest Critic Verdict: <span class="${latestCritic.verdict === "PASS" ? "mint" : latestCritic.verdict === "REVISE" ? "warn" : "failed"}">${esc(latestCritic.verdict)}</span></b><small>${time(latestCritic.at)}</small></div><div class="critic-badges"><span class="${latestCritic.wholeArtifactInspected ? "mint" : "failed"}">${latestCritic.wholeArtifactInspected ? "✓" : "✗"} Whole artifact</span><span class="${latestCritic.trajectoryVerified ? "mint" : "failed"}">${latestCritic.trajectoryVerified ? "✓" : "✗"} Trajectory</span><span class="${!latestCritic.proxyGamingDetected ? "mint" : "failed"}">${!latestCritic.proxyGamingDetected ? "✓" : "✗"} No gaming</span><span class="${latestCritic.foundationViable ? "mint" : "failed"}">${latestCritic.foundationViable ? "✓" : "✗"} Foundation viable</span></div>${latestCritic.downgradeNote ? `<p class="small warn">${esc(latestCritic.downgradeNote)}</p>` : ""}${latestCritic.rubricAuditNote ? `<p class="small">${esc(latestCritic.rubricAuditNote)}</p>` : ""}${latestCritic.targetedFix ? `<p class="small"><b>Next fix:</b> ${esc(latestCritic.targetedFix)}</p>` : ""}${renderArtifacts(latestCritic.artifacts)}</div>`
-      : "") +
-    (kind === "auditor" || (kind === "consolidator" && !spec.auditor)
-      ? btn(
-          r.auditorRunning ? "Auditing…" : "Run health audit now",
-          () => post("health-audit"),
-          "block",
-          r.auditorRunning ? "disabled" : "",
-        ) +
-        esc(r.auditorError) +
-        (audit
-          ? `<p>${esc(audit.headline)}</p><p>${esc(audit.recommendedAction)}</p>` +
-            link(audit.link)
-          : "")
-      : "") +
-    (kind === "thinking" ? btn("+ Explore an idea", think, "block") : "") +
-    (threadLinks.length ? `<div class="row" style="margin:10px 0">${threadLinks.join(" ")}</div>` : "") +
-    (roleFacts.length
-      ? `<hr>${roleFacts.map((f) => `<p class="small"><b>${esc(f.state)}</b> · ${esc(f.model)}<br>${esc(f.work)}</p>`).join("")}`
-      : "") +
-    `<details><summary>Responsibilities and checks</summary>${["owns", "neverTouches", "criteria"].map((k) => `<h3>${{ owns: "Owns", neverTouches: "Out of scope", criteria: "Success checks" }[k]}</h3>` + (s[k] || []).map((x) => `<p>${esc(x.title ? x.title + " · " + x.detail : x)}</p>`).join("")).join("")}</details>` +
-    (kind === "harness"
-      ? details("Verification", r.nodes.det_gate.output)
-      : "") +
-    "<hr>" +
-    heading("Main thread") +
-    reportFeed()
+
+function renderTalk() {
+  const { run } = state;
+  if (!run) return patch($("#talk"), "");
+  const live = !run.legacy && !run.settled;
+  const items = [
+    ...run.reports.filter((p) => !p.replyTo).map((p) => ({ ...p, who: "builder" })),
+    ...(run.messages || []).filter((m) => m.kind === "note").map((m) => ({ ...m, who: "you" })),
+  ].sort((a, b) => b.at.localeCompare(a.at));
+  const builder = run.members?.find((m) => m.role === "builder" && !m.leftAt);
+  const delivery = (m) =>
+    m.status === "done" ? "" : m.status === "seen" ? `Read ${ago(m.seenAt)}, no answer yet` : run.status === "paused" ? "Arrives when you resume" : run.delivery.route === "none" || run.delivery.error ? "Read at the builder's next check-in" : "On its way";
+  patch(
+    $("#talk"),
+    `<div class="heading"><h2>Main thread</h2>${threadLink(builder?.link, "Open in T3")}</div>
+     ${live ? `<form data-do="tell"><label><span class="sr">Tell the team</span><textarea rows="3" data-draft="tell-${esc(run.id)}" data-key="tell" placeholder="Tell the team something" required></textarea></label><div class="row"><button class="primary" data-key="send">Send</button><small class="muted">Reaches the builder between steps</small></div></form>` : ""}
+     <ol class="feed">${items
+       .slice(0, 60)
+       .map((m) =>
+         m.who === "you"
+           ? `<li class="mine"><small>You, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p>${m.reply ? `<blockquote><small>Builder, ${ago(m.doneAt)}</small><p class="prose">${esc(m.reply)}</p></blockquote>` : `<small>${delivery(m)}</small>`}</li>`
+           : `<li><small>${run.legacy ? "Team" : "Builder"}, ${ago(m.at)}</small><p class="prose">${esc(m.text)}</p></li>`,
+       )
+       .join("") || '<li class="muted">Short reports from the builder appear here.</li>'}</ol>`,
   );
 }
-function field(name, label, optional = false) {
-  return `<label>${esc(label)}<input name="${name}" ${optional ? "" : "required"}></label>`;
+
+function render() {
+  if (!state.config) return;
+  renderTop();
+  renderGoals();
+  renderStatus();
+  renderDecisions();
+  renderDigest();
+  renderOutcomes();
+  renderTeam();
+  renderWork();
+  renderRisks();
+  renderTalk();
+  const waiting = state.runs.filter((r) => r.needsYou).length;
+  document.title = `${waiting ? `(${waiting}) ` : ""}${state.run?.title || "Agent Team Studio"}`;
 }
-function ask(title, html, fn) {
-  const d = $("dialog"),
-    form = $("form");
-  form.innerHTML =
-    heading(title) +
-    html +
-    '<div class="row"><button class="primary">Continue</button><button type="button" id="cancel">Cancel</button></div><p class="warn"></p>';
-  $("#cancel").onclick = () => d.close();
-  const target = r.id;
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    if (target !== r.id) return d.close();
-    const ok = form.querySelector(".primary");
-    ok.disabled = true;
+
+let ticket = 0;
+async function load(id = state.id) {
+  const mine = ++ticket;
+  const [config, { runs }] = await Promise.all([api("config"), api("runs")]);
+  const target = runs.find((r) => r.id === id) || runs.find((r) => r.needsYou) || runs.find((r) => !r.settled);
+  const run = target ? await api(`runs/${encodeURIComponent(target.id)}`) : null;
+  if (mine !== ticket) return;
+  if (run && !(run.id in state.since)) state.since[run.id] = run.seenAt || null;
+  if (run?.id !== state.id) {
+    state.allNews = false;
+    window.scrollTo(0, 0);
+    $("#main").scrollTop = 0;
+  }
+  Object.assign(state, { config, runs, run, id: run?.id || null });
+  if (run) {
+    localStorage.setItem(LAST_RUN, run.id);
+    if (location.hash.slice(1) !== encodeURIComponent(run.id)) history.replaceState(null, "", `#${encodeURIComponent(run.id)}`);
+  }
+  render();
+}
+
+// Dialogs
+
+function dialog(title, body, submit, label = "Save") {
+  const el = $("#dialog");
+  el.className = "";
+  el.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2>${body}<p class="error" role="alert" hidden></p><div class="row end"><button type="button" data-do="close">Cancel</button><button class="primary">${esc(label)}</button></div></form>`;
+  const form = $("form", el);
+  // Closing by accident keeps what was typed.
+  const fields = [...form.querySelectorAll('textarea, input[name="title"]')];
+  for (const f of fields) {
+    f.dataset.draft = `dialog-${title === "New goal" ? "" : state.id}-${title}-${f.name}`;
+    f.value = drafts.get(f.dataset.draft) || f.value;
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const button = $(".primary", form);
+    button.disabled = true;
     try {
-      await fn(Object.fromEntries(new FormData(form)));
-      d.close();
-    } catch (err) {
-      form.querySelector("p.warn").textContent = err.message;
+      await submit(Object.fromEntries(new FormData(form)));
+      for (const f of fields) drafts.delete(f.dataset.draft);
+      el.close();
+    } catch (error) {
+      const box = $(".error", form);
+      box.textContent = error.message;
+      box.hidden = false;
     } finally {
-      ok.disabled = false;
+      button.disabled = false;
     }
   };
-  d.showModal();
+  el.showModal();
 }
-function newRun() {
-  ask(
-    "New run",
-    `<label>Template<select name="templateId">${options(
-      Object.values(cfg.templates).map((t) => [t.id, t.name]),
-      cfg.defaultTemplate,
-    )}</select></label>
- <label>Mode<select name="mode"><option value="demo">Interactive sample</option><option value="observer">Connected board · agent reports</option><option value="dry-run">Preview · simulated workflow</option><option value="live" ${cfg.orchestrator.available ? "" : "disabled"}>Live · requires T3 bridge</option></select></label>
- <div id="custom" hidden>${field("title", "Name", true)}${field("goal", "Goal", true)}${field("question", "Design question (optional)", true)}<label>Profile<select name="profile">${options(
-   Object.entries(cfg.config.profiles).map(([v, p]) => [v, p.label]),
-   cfg.config.defaultProfile,
- )}</select></label></div>`,
-    async (data) => {
-      if (data.mode !== "demo" && (!data.title.trim() || !data.goal.trim()))
-        throw Error("Enter a name and a goal.");
-      if (
-        data.mode === "live" &&
-        !confirm(
-          "Start live threads? This may spend tokens, run configured commands and change the configured repository.",
-        )
-      )
-        throw Error("Launch cancelled");
-      const result = await api(
-        data.mode === "demo"
-          ? "runs/demo"
-          : data.mode === "observer"
-            ? "runs/import-live"
-            : "runs",
-        {
-          ...data,
-          designQuestions: data.question ? [data.question] : [],
-        },
-      );
-      selection = "thread";
-      await load(result.run.id);
-    },
-  );
-  $("[name=mode]").onchange = (e) =>
-    ($("#custom").hidden = e.target.value === "demo");
-}
-function task(bucket) {
-  const defaultStage = stageProgress?.currentStage || "core";
-  ask(
-    "Add task",
-    field("title", "Task") +
-      `<label>Stage<select name="phase">${options(
-        [
-          ["core", "1 · Core Proof"],
-          ["reliability", "2 · Reliability & Edge Cases"],
-          ["polish", "3 · Interface & Delivery"],
-        ],
-        defaultStage,
-      )}</select></label>` +
-      field("owner", "Owner (defaults to Lead Builder)", true) +
-      field("notes", "Notes", true) +
-      field("check", "Acceptance check", true),
-    (d) =>
-      post("backlog", {
-        ...d,
-        bucket,
-        owner: d.owner || "Lead Builder",
-        acceptanceCriteria: d.check ? [d.check] : [],
-      }),
-  );
-}
-function unlockStage(stage) {
-  ask(
-    `Unlock stage · ${stage}`,
-    `<p class="small">Unlocks Stage "${esc(stage)}" so tasks in this stage can be activated. Only override if you deliberately accept proceeding before earlier criteria are proven.</p>` +
-      field("reason", "Reason / decision note", true),
-    (d) => post("stage", { stage, reason: d.reason || "", force: true }),
-  );
-}
-function openPivotModal() {
-  ask(
-    "Foundation Pivot · Start Fresh Approach",
-    `<p class="small">Archives active &amp; up-next tasks as reference history, records lessons learned, resets patch counters, and starts a clean Stage 1 Core task.</p>` +
-      `<label>Lessons learned from prior attempt<textarea name="lessonsLearned" placeholder="What broke or proved structurally fragile?"></textarea></label>` +
-      `<label>Fresh hypothesis / clean model direction<textarea name="freshHypothesis" required placeholder="Smallest coherent first-principles model to test first…"></textarea></label>` +
-      field("resetTaskTitle", "First Stage 1 Core task", true) +
-      field("resetTaskCheck", "Whole-artifact / trajectory check", true),
-    (d) => post("pivot", { ...d, resume: true }),
-  );
-}
-async function openBriefModal() {
-  const brief = await api("runs/" + encodeURIComponent(r.id) + "/brief");
-  const d = $("dialog"),
-    form = $("form");
-  form.innerHTML =
-    heading(`Stage-Locked Team Brief · ${brief.stageLabel}`) +
-    `<p class="small">Copy these charters when launching Lead Builder or Independent Critic threads so every session stays stage-gated, WIP=1, and polling-free.</p>` +
-    `<h3>Lead Builder Charter</h3><textarea id="brief-builder" readonly style="min-height:140px;font-size:12px">${esc(brief.builderBrief)}</textarea>` +
-    `<div class="row" style="margin:6px 0 12px"><button type="button" class="primary" id="copy-builder">Copy Builder Brief</button></div>` +
-    `<h3>Independent Critic Charter</h3><textarea id="brief-critic" readonly style="min-height:140px;font-size:12px">${esc(brief.criticBrief)}</textarea>` +
-    `<div class="row" style="margin-top:6px"><button type="button" class="primary" id="copy-critic">Copy Critic Brief</button><button type="button" id="cancel">Close</button></div>`;
-  $("#cancel").onclick = () => d.close();
-  $("#copy-builder").onclick = async () => {
-    await navigator.clipboard.writeText(brief.builderBrief).catch(() => {});
-    notice("Copied Lead Builder brief.");
-  };
-  $("#copy-critic").onclick = async () => {
-    await navigator.clipboard.writeText(brief.criticBrief).catch(() => {});
-    notice("Copied Independent Critic brief.");
-  };
-  d.showModal();
-}
-function risk() {
-  ask("New risk", field("title", "Risk") + field("detail", "Impact"), (d) =>
-    post("risks", d),
-  );
-}
-function addReport() {
-  ask(
-    "Post to main thread",
-    `<label>Short report or note<textarea name="text" required placeholder="Brief update, decision, or checkpoint note…"></textarea></label>`,
-    (d) => post("report", { author: "user", text: d.text }),
-  );
-}
-function criterion(defaultTier = "goal") {
-  ask(
-    defaultTier === "goal" ? "New goal criterion" : "New milestone check",
-    `<label>Tier<select name="tier">${options(
-      [
-        ["goal", "Goal outcome (high-level, enduring)"],
-        ["milestone", "Milestone / task check"],
-      ],
-      defaultTier === "milestone" ? "milestone" : "goal",
-    )}</select></label>` +
-      `<label>Stage<select name="phase">${options(
-        [
-          ["core", "1 · Core Proof"],
-          ["reliability", "2 · Reliability & Edge Cases"],
-          ["polish", "3 · Interface & Delivery"],
-        ],
-        stageProgress?.currentStage || "core",
-      )}</select></label>` +
-      field("title", "Name") +
-      field("rule", "Outcome or rule") +
-      field("check", "How to verify (whole artifact & trajectory)") +
-      field("falsifier", "Falsifier (what degenerate/frozen failure looks like)"),
-    (d) => post("link-thread", { ...d, status: "open" }),
-  );
-}
-function think() {
-  const directHref = toT3Href(
-    r.thinkingThreads?.[0]?.link ||
-      r.context?.controlThreadLink ||
-      r.nodes?.design?.threads?.[0]?.link ||
-      r.nodes?.evaluator?.threads?.[0]?.link,
-  );
-  if (directHref) {
-    window.location.href = directHref;
-    notice("Opening thread in T3 Code…");
-    return;
-  }
-  ask(
-    "Explore an idea",
-    `<p class="small">Launches a read-only Thinking Partner thread to explore a topic or limitation.</p>` +
-      field("topic", "Topic or question") +
-      field("contextNotes", "Starting context", true),
-    async (d) => {
-      const id = r.id;
-      const res = await api("runs/" + encodeURIComponent(id) + "/think", d);
-      await load(id);
-      const href = toT3Href(res.thread?.link);
-      if (href) {
-        window.location.href = href;
-        notice("Opened Thinking Partner thread in T3 Code.");
-      } else {
-        notice("Thinking Partner thread queued.");
-      }
-    },
-  );
-}
-async function solveInT3(payload) {
-  const id = r.id;
-  const isLocal = ["localhost", "127.0.0.1"].includes(location.hostname);
-  notice("Launching dedicated problem-solving session in T3 Code…");
-  const res = await api("runs/" + encodeURIComponent(id) + "/risk-session", payload);
-  await load(id);
-  const href = toT3Href(res.thread?.link);
-  if (href && isLocal) {
-    window.location.href = href;
-    notice("Opened solving session in T3 Code.");
-  } else {
-    notice("Solving session launched — open it in T3 Code.");
-  }
-}
-async function mitigate(x) {
-  const id = crypto.randomUUID();
-  await post("backlog", { title: "Mitigate: " + x.title, id });
-  await post("risks", { ...x, linkedTaskId: id });
-}
-async function move(b, bucket) {
-  if (
-    bucket === "done" &&
-    b.acceptanceCriteria?.some((c) => c.status !== "passed") &&
-    !confirm("Some checks have not passed. Move to Done anyway?")
-  )
-    return;
-  await post("backlog", { ...b, bucket });
-}
-function search(query = "") {
-  const input = $("#q");
-  input.oninput = () => {
-    $("#results").innerHTML = [
-      ...Object.entries(spec).map(([k, s]) => [s.label, k]),
-      ...r.backlog.map((x) => [x.title, "task:" + x.id]),
-      ...r.traceability.map((x, i) => [x.title, "criterion:" + i]),
-      ["Goal details", "goal"],
-      ["Risk register", "risks"],
-      ["Main thread", "thread"],
-      ["Stop conditions", "guard"],
-    ]
-      .filter(([l]) => l.toLowerCase().includes(input.value.toLowerCase()))
-      .map(([l, k]) => pick(esc(l), k, "block"))
-      .join("");
-  };
-  input.value = query;
-  input.oninput();
-  input.focus();
-}
-function report(err) {
-  notice(err.message);
-}
-document.onclick = (e) => {
-  const b = e.target.closest("[data-a]");
-  if (b) Promise.resolve().then(actions[b.dataset.a]).catch(report);
+const area = (name, label, value = "", extra = "") => `<label>${label}<textarea name="${name}" rows="4" ${extra}>${esc(value)}</textarea></label>`;
+
+const ACTIONS = {
+  open: (el) => load(el.dataset.id || el.value),
+  close: () => $("#dialog").close(),
+  "all-news": () => ((state.allNews = true), renderDigest()),
+  new: () =>
+    dialog(
+      "New goal",
+      `<label>What do you want to be true at the end?<textarea name="goal" rows="5" required minlength="15" placeholder="Describe the result, not the steps"></textarea></label>
+       <label>Short name<input name="title" required maxlength="100"/></label>
+       <fieldset><legend>Who judges the work</legend>
+         <label class="choice"><input type="radio" name="team" value="reviewed" checked/><span>A separate critic<small>${esc(state.config.critic || "Another model")} judges each submission. You decide at the end.</small></span></label>
+         <label class="choice"><input type="radio" name="team" value="solo"/><span>I do<small>Cheaper and better for small or visual work. You judge each submission.</small></span></label></fieldset>
+       <label>Kind of work<select name="recipe">${[...state.config.recipes].sort((a, b) => (b.id === "general") - (a.id === "general")).map((r) => `<option value="${esc(r.id)}">${esc(r.name)}: ${esc(r.description)}</option>`).join("")}</select></label>
+       <label>Project folder<input name="repoPath" value="${esc(state.config.repoPath)}" required/></label>`,
+      async (data) => {
+        const { runId } = await api("runs", data);
+        await load(runId);
+      },
+      "Start",
+    ),
+  answer: async (el) => {
+    const field = $(`[data-draft="note-${CSS.escape(el.dataset.id)}"]`);
+    const note = field.value.trim();
+    if (el.dataset.needs && !note) {
+      field.focus();
+      return toast("Say what should change first.", true);
+    }
+    const buttons = [...el.parentElement.children];
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      const { applied } = await act("answer", { decisionId: el.dataset.id, choice: el.dataset.choice, note });
+      drafts.delete(field.dataset.draft);
+      toast(applied);
+    } finally {
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  },
+  dispute: (el) => act("dispute", { decisionId: el.dataset.id }).then(() => toast("Undone. The team was told to stop acting on it.")),
+  resume: () => dialog("Resume the team", area("note", "Anything they should know first?", "", 'placeholder="Optional"'), (d) => act("resume", d), "Resume"),
+  pause: () => dialog("Pause the team", area("reason", "Why? The team will see this.", "", 'placeholder="Optional"'), (d) => act("pause", d), "Pause"),
+  retry: (el) => act("retry", { itemId: el.dataset.id }).then(() => toast("Trying again.")),
+  explore: (el) =>
+    dialog("Explore an idea", `<p class="muted">Opens a read-only thread in T3 Code. The builder keeps working.</p>${area("text", "What do you want to explore?", el.dataset.text, "required")}`, (d) => act("explore", d).then(() => toast("The thread will appear in T3 Code and under recent news.")), "Open thread"),
+  fresh: () => dialog("Start a different approach", `<p>Every outcome must be proven again and open tasks are parked. Earlier commits stay in Git.</p>${area("reason", "What was wrong with this approach?", "", 'required minlength="5"')}`, (d) => act("fresh-start", d), "Start fresh"),
+  replace: () => dialog("Replace the builder", "<p>Stops the current builder thread and opens a new one. It picks up from the outcomes, tasks and commits recorded here.</p>", () => act("replace-builder"), "Replace"),
+  settle: () => act("settle", { settled: true }).then(() => toast("Put away.")),
+  reopen: () => act("settle", { settled: false }),
+  delete: () => dialog("Delete this goal", `<p>Moves “${esc(state.run.title)}” and its evidence to the <code>runs/archive</code> folder.</p>`, () => act("delete"), "Delete"),
+  sleep: async () => {
+    const { armed } = await api("sleep", { armed: !state.config.sleep.armed });
+    await load();
+    toast(armed ? "This PC will sleep once every team has been idle for about six minutes." : "The PC stays awake.");
+  },
+  remote: async () => {
+    const { local } = state.config;
+    const remote = local ? await api("remote", { show: true }) : state.config.remote;
+    const link = remote.magicUrl || remote.publicUrl;
+    const el = $("#dialog");
+    el.className = "";
+    el.innerHTML = `<div class="sheet"><h2>Open on your phone</h2>${
+      link
+        ? `<p>Open this address on the other device.${remote.magicUrl ? " It signs in by itself, so share it with nobody." : ""}</p><p><input readonly value="${esc(link)}" aria-label="Address" type="${remote.magicUrl ? "password" : "text"}"/></p><div class="row"><button class="primary" data-do="copy" data-text="${esc(link)}">Copy address</button>${remote.permanent || !local ? "" : '<button data-do="remote-off">Turn off</button>'}</div>`
+        : local ? '<p>Creates a temporary public address, protected by your access token.</p><div class="row"><button class="primary" data-do="remote-on">Turn on</button></div>' : "<p>Turn this on from the PC that runs Studio.</p>"
+    }<div class="row end"><button data-do="close">Close</button></div></div>`;
+    el.showModal();
+  },
+  "remote-on": async (el) => {
+    el.disabled = true;
+    el.textContent = "Connecting…";
+    try {
+      await api("remote", { enabled: true });
+    } finally {
+      $("#dialog").close();
+    }
+    await load();
+    ACTIONS.remote();
+  },
+  "remote-off": async () => {
+    await api("remote", { enabled: false });
+    $("#dialog").close();
+    await load();
+  },
+  copy: (el) => navigator.clipboard.writeText(el.dataset.text).then(() => toast("Copied.")),
+  zoom: (el) => {
+    const box = $("#dialog");
+    box.className = "zoom";
+    box.innerHTML = `<figure><img src="${evidenceUrl(el.dataset.file)}" alt="${esc(el.dataset.caption)}"/><figcaption>${esc(el.dataset.caption)}</figcaption></figure><button data-do="close">Close</button>`;
+    box.showModal();
+  },
 };
-document.onkeydown = (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === "k" && !$("dialog").open) {
-    e.preventDefault();
-    select("search");
+
+const run = (el, event) =>
+  Promise.resolve()
+    .then(() => ACTIONS[el.dataset.do](el, event))
+    .catch((error) => toast(error.message, true));
+
+document.addEventListener("click", (event) => {
+  const el = event.target.closest("button[data-do]");
+  const menu = $(".menu[open]");
+  if (menu && (!menu.contains(event.target) || el)) menu.open = false;
+  if (el) run(el, event);
+  else if (event.target.id === "dialog" && !$("form", event.target)) event.target.close();
+});
+document.addEventListener("change", (event) => event.target.matches("select[data-do]") && run(event.target, event));
+document.addEventListener("input", (event) => event.target.dataset.draft && drafts.set(event.target.dataset.draft, event.target.value));
+let sending = false;
+document.addEventListener("submit", async (event) => {
+  if (event.target.dataset.do !== "tell") return;
+  event.preventDefault();
+  const field = $("textarea", event.target);
+  const text = field.value.trim();
+  if (!text || sending) return;
+  sending = true;
+  const key = field.dataset.draft;
+  try {
+    await act("tell", { text });
+    // Keep anything typed while it was on its way.
+    if ((drafts.get(key) ?? "").trim() === text) {
+      drafts.delete(key);
+      const now = $(`[data-draft="${CSS.escape(key)}"]`);
+      if (now) now.value = "";
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    sending = false;
   }
-};
-document.ondragstart = (e) => {
-  const b = e.target.closest(".task");
-  if (b) e.dataTransfer.setData("text/plain", b.dataset.id);
-};
-document.ondragover = (e) => {
-  const lane = e.target.closest(".lane");
-  if (lane) {
-    e.preventDefault();
-    lane.classList.add("over");
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    const menu = $(".menu[open]");
+    if (menu) {
+      menu.open = false;
+      $("summary", menu).focus();
+    }
   }
-};
-document.ondragleave = (e) =>
-  e.target.closest(".lane")?.classList.remove("over");
-document.ondrop = (e) => {
-  const lane = e.target.closest(".lane");
-  if (lane) {
-    e.preventDefault();
-    lane.classList.remove("over");
-    const task = r.backlog.find(
-      (x) => x.id === e.dataTransfer.getData("text/plain"),
-    );
-    if (task) move(task, lane.dataset.lane).catch(report);
-  }
-};
-for (const split of document.querySelectorAll(".split")) {
-  const side = split.dataset.side;
-  const resize = (value) => {
-    document.documentElement.style.setProperty("--" + side, value);
-    localStorage.setItem("studio." + side, value);
-  };
-  resize(localStorage.getItem("studio." + side) || "");
-  split.ondblclick = () => resize("");
-  split.onpointerdown = (e) => {
-    split.setPointerCapture(e.pointerId);
-    split.onpointermove = (p) =>
-      resize(
-        Math.min(
-          innerWidth * 0.3,
-          Math.max(180, side === "left" ? p.clientX : innerWidth - p.clientX),
-        ) + "px",
-      );
-  };
-  split.onlostpointercapture = () => (split.onpointermove = null);
-}
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && event.target.dataset?.key === "tell") event.target.form.requestSubmit();
+});
+
+// "Since you were here" moves on only after the page has really been looked at.
+let visibleFor = 0;
+let hiddenAt = 0;
+setInterval(() => {
+  if (document.visibilityState !== "visible" || !state.run || state.run.legacy) return;
+  visibleFor += 5;
+  if (visibleFor % 15 === 0) api(`runs/${encodeURIComponent(state.id)}/seen`, { at: state.run.updatedAt }).catch(() => {});
+}, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") return (hiddenAt = Date.now());
+  visibleFor = 0;
+  if (Date.now() - hiddenAt > 10 * 60000) state.since = {};
+  load().catch(() => {});
+});
+setInterval(render, 30000);
+addEventListener("hashchange", () => load(decodeURIComponent(location.hash.slice(1))).catch((e) => toast(e.message, true)));
+
 try {
-  cfg = await api("config");
-  sleepState = cfg.sleepWhenDone || sleepState;
-  remoteState = cfg.remote || remoteState;
-  await load(localStorage.getItem("studio.run"));
+  await load();
   const events = new EventSource("/api/events");
-  let reload;
-  events.addEventListener("run:update", () => {
-    clearTimeout(reload);
-    reload = setTimeout(() => load().catch(report), 160);
-  });
-  events.addEventListener("sleep:update", (e) => {
-    try {
-      sleepState = JSON.parse(e.data);
-      render();
-    } catch {}
-  });
-  events.addEventListener("remote:update", (e) => {
-    try {
-      remoteState = JSON.parse(e.data);
-      render();
-    } catch {}
-  });
-  events.onopen = () => load().catch(report);
-  events.onerror = () => notice("Reconnecting to Studio…");
-} catch (err) {
-  $("#stage").textContent = err.message;
+  let timer;
+  const refresh = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => load().catch((e) => toast(e.message, true)), 200);
+  };
+  let dropped = false;
+  events.addEventListener("run", refresh);
+  events.addEventListener("sleep", refresh);
+  events.addEventListener("remote", refresh);
+  events.onopen = () => {
+    if (dropped) refresh();
+    dropped = false;
+  };
+  events.onerror = () => {
+    if (!dropped) toast("Lost contact with Studio. Reconnecting.", true);
+    dropped = true;
+  };
+} catch (error) {
+  $("#status").innerHTML = `<h1>Studio did not load</h1><p>${esc(error.message)}</p>`;
 }

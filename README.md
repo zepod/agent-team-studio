@@ -1,65 +1,68 @@
-﻿# Agent Team Studio
+# Agent Team Studio
 
-A local dashboard for people directing several AI agents. See what the team is doing, follow one agent over time, and decide when to review the work.
+A local workbench for getting proven work out of AI agents without babysitting them.
 
-![Game development sample with a task board, team roles and status history](docs/studio.png)
+You agree what counts as done. **One builder** edits. **Studio** runs the agreed check on every submitted commit. **A fresh critic**, from another model family, judges the evidence without hearing the builder's side. **You** are asked only when a decision is yours.
 
-## Start locally
+![A goal in Studio with its outcomes, evidence and critic findings](docs/studio.png)
 
-Use Node.js 20 or newer. The dashboard has no npm dependencies or build step.
+*Sample data.*
 
-```sh
-git clone https://github.com/zepod/agent-team-studio.git
-cd agent-team-studio
-npm start
-```
+## Start
 
-Open [localhost:4321](http://127.0.0.1:4321). On Windows, double-click **Start Studio.cmd** to start the server and open the dashboard together. Your first visit creates a fictional game project. No paid agents are launched.
+Needs Node.js 20 or later and Git. There is nothing to install.
 
-### Main thread reports
+- Windows: open `Start Studio.cmd`.
+- Anywhere: `npm start`, then open <http://127.0.0.1:4321>.
 
-Studio's right sidebar shows the **Main thread**—short, plain-language reports from the top-level Director model (the primary conversation between you and the team). No local Ollama summarizer is required.
+Copy `config/workspace.json` to `config/workspace.local.json` and set your project folder, models and check command. Then connect your agents: see [Connecting agents](docs/integrations.md).
 
-The Director posts concise checkpoint reports directly via `studio_report` (or `POST /api/runs/<id>/report`), and in live mode Studio can also sync messages directly from the bound Director thread (`POST /api/runs/<id>/sync-reports`). The banner at the top highlights the latest Director report with a one-click link to open the main thread in T3 Code.
+## How a goal runs
 
-## Try it in five minutes
+1. **Agree.** The builder proposes one to six outcomes. Each has a check and a falsifier: what would show it only looks done. You agree, and they lock.
+2. **Build.** One build task at a time. Up to three read-only scouts can look things up in parallel.
+3. **Submit.** The builder names a commit and the files that show the result. Studio copies those files, so later edits cannot change what was judged, and runs the agreed command in a clean checkout of that commit.
+4. **Judge.** If the check passes, Studio starts a new critic thread. It gets the outcomes, the diff and the frozen evidence. The builder's summary is held back.
+5. **Decide.** Studio works out what the verdict proves. When everything holds, you accept it or send it back.
 
-1. **Explore the sample.** Move a task, add a pass condition and mark it pending, passed or failed. Moving unchecked work to Done asks for confirmation. Open the risk register to record evidence, create a mitigation task and advance a risk through investigation and mitigation to resolution.
-2. **Choose New run → Preview.** Enter your own goal. The preview simulates agent outputs and verification using local fixtures. Approve or revise the brief, then accept the delivery or request another cycle. No repository changes are made in preview.
-3. **Inspect the team.** Select a role for responsibilities and checks. Use Ctrl+K to find a task or criterion. Drag a sidebar divider to resize it and double-click to reset.
-4. **Control progression.** Pause saves workflow state. Stop conditions show active time and steering limits. A red audit or a completed roadmap can stop progression at the next evaluation. Audits are manual by default. Checkpoint rewind restores workflow state and discards later workflow checkpoints. It does not undo files, model calls, risk entries or external activity.
+Core outcomes come first. Later ones count only once the core is proven, though one submission can prove both. Outcomes a command can settle, such as "all tests pass", can skip the critic if you agree to that. Core outcomes never can.
 
-## Connect real work
+## What Studio enforces
 
-For an existing agent team, use the [reports API or MCP tools](docs/integrations.md). The top-level Director posts short progress reports (`studio_report`), which appear directly in the right sidebar and top banner, while workers report factual status (`studio_activity`) and update task criteria and risks. There is no summary model or polling loop.
+| Rule | Why |
+| --- | --- |
+| Agents cannot mark anything proven. Studio derives it from a commit, a check and a verdict. | Teams that grade themselves pass. |
+| Proof belongs to a commit. Changing a file in an outcome's scope reopens it. | Old proof does not describe new code. |
+| Two rounds without new proof, or a critic who doubts the approach, stop the loop and ask you. | Patching a bad approach costs more than restarting it. |
+| Only the dashboard can resume, extend, accept or change agreed outcomes. | An agent under pressure will loosen its own limits. |
+| An agent may pass on your chat answer to a question or to the proposed outcomes, with your words quoted. You can take it back. Verdicts, acceptance, new commands and new folders need your click. | You should not have to leave the conversation for small answers, and "looks good" in chat is not a sign-off. |
+| One process writes. If it is down, tools fail and say so. | Two writers lose work. |
 
-The optional **Live** workflow targets a compatible T3 Code bridge. It can launch billable threads, execute a configured command and ask the delivery agent to merge a candidate. Read the [setup and limitations](docs/integrations.md) before enabling it. This adapter is experimental.
+**Limits.** These rules stop agents drifting, not one that is trying to deceive you: anything that can run programs on your PC could imitate the dashboard. The check command runs with your rights, so read it before you agree. Role limits, such as the critic not editing, are instructions rather than file permissions.
 
-## Default team structure (`focused-team`)
+## When not to use it
 
-**Focused Studio Team** is the default 4-node structure built to eliminate coordination theater, polling chatter, proxy-gaming, and sunk-cost patching:
+A single agent is better for small edits and for work you can judge at a glance. For small or visual goals that still need a record, choose **I judge** instead of a critic.
 
-1. **You · Lead** — Owns vision, Stage 1 falsifiers, stage unlocks, Pivot/Start-Fresh decisions, and final visual/feel judgment.
-2. **Lead Builder** — One continuous AI owner (WIP = 1 active task) owning hypothesis, clean implementation, matched experiments, and whole-artifact visual/raw captures.
-3. **Independent Critic** — Fresh-context adversarial AI (different model family), **event-driven only (zero polling)**. Inspects whole artifacts & trajectories, tests falsifiers, and issues `PASS`, `REVISE`, `REJECT`, or `PIVOT_RESET` via `studio_critic_verdict`.
-4. **Ground Truth Harness** — Zero-token deterministic checks, matched controls, and reproducible visual/raw artifact captures.
+## Reading the dashboard
 
-### Hard guardrails enforced by Studio
+- **The heading** says how it is going and whether it needs you.
+- **Orange cards** are decisions. Every option says what it does.
+- **Since you were here** lists what changed since your last visit on any device.
+- **What counts as done** shows each outcome, who confirmed it, on which commit, and the evidence.
+- **Team** shows whose turn it is and the last sign of life. A builder that goes quiet gets one reminder, then you are told.
+- **Main thread** is where you talk to the builder. You can see when a message was read and answered.
 
-- **Sequential Stage Gates (`1 · Core Proof` → `2 · Reliability` → `3 · Polish`)**: Studio blocks activating Stage 2/3 tasks while Stage 1 Core goal criteria remain unproven (unless explicitly overridden by the Human Lead).
-- **WIP = 1 Active Focus**: Blocks activating multiple concurrent slices unless explicitly overridden.
-- **Anti-Goodhart Critic Gate & Evidence Locks**: Workers/Builders cannot author, weaken, or self-prove criteria. Marking a goal criterion `proven` requires concrete whole-artifact evidence and a declared falsifier. Any Critic `PASS` lacking `wholeArtifactInspected: true` or `trajectoryVerified: true` (or flagging `proxyGamingDetected` / `foundationViable: false`) is automatically downgraded.
-- **Foundation Pivot Circuit Breaker**: After 2 revision cycles without advancing a core criterion (or whenever the Critic flags `foundationViable: false`), Studio pauses with a **WAITING FOR YOU** Pivot decision (`studio_pivot`) to archive the old attempt and start clean.
-- **Stage-Locked Team Briefs (`studio_brief`)**: Generates exact copy-paste charters for Lead Builder and Independent Critic threads.
+The **⋯** menu pauses the team, opens a side thread for an idea, starts a different approach, replaces a stuck builder, puts the PC to sleep when everything is idle, and shows the address for your phone.
 
-Legacy 6-role templates (`game-dev`, `software-engineering`, `research-simulation`) remain supported and drop-in customizable under `templates/`.
+## Remote access
 
-Copy [the workspace configuration](config/workspace.json) to `config/workspace.local.json` for personal settings. Select a `defaultTemplate` or adjust profile budgets. Use [the environment example](.env.example) for port and webhook overrides in `.env.local`.
+Studio listens on this PC only. To reach it elsewhere, set `HOST`, `STUDIO_ACCESS_TOKEN` and `STUDIO_ALLOWED_HOSTS` in `.env.local`, or turn on a temporary tunnel from **Open on your phone**. Every visitor that is not this PC needs the token. Use HTTPS outside your home network.
 
-## Privacy and development
+## Data
 
-This is a single-user loopback service without authentication. Keep the port private and use trusted local software. Run data is stored unencrypted in `runs/`. It can include short director reports, work facts, outputs, paths, identifiers and checkpoints. Never publish run files or private templates. Configured live providers and webhooks receive data needed for their actions.
+Each goal is a folder in `runs/` with one `run.json` and its evidence. Deleting moves it to `runs/archive`. Runs made by Studio 1 open as read-only records.
 
-Use `npm test` to run the Node test suite. Tests use temporary workspaces and injected adapters. No API credentials or live bridge are required. Contributions should include a focused regression test and fictional examples.
+`npm test` runs the suite against real Git repositories and a real server.
 
-[MIT license](LICENSE)
+MIT licence.

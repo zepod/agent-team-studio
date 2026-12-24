@@ -1,0 +1,14 @@
+{
+  "id": "general",
+  "name": "General",
+  "description": "Any goal in a Git project.",
+  "invariants": ["Report what does not work as plainly as what does."],
+  "examples": [
+    {
+      "stage": "core",
+      "title": "The thing that makes the goal true, in words the lead would use",
+      "check": "What to run or open, and what it must show",
+      "falsifier": "How it could look finished and still miss the goal"
+    }
+  ]
+}
