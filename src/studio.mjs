@@ -298,11 +298,11 @@ export class Studio extends EventEmitter {
     try {
       if (actor !== "human") this.join(run, "builder", input);
       if (input.outcomes) this.proposeOutcomes(run, input, actor);
+      this.save(run);
     } catch (error) {
       this.runs.delete(run.id);
       throw error;
     }
-    this.save(run);
     this.dispatch();
     return { runId: run.id, status: run.status, next: this.next(run).next };
   }
@@ -977,10 +977,12 @@ export class Studio extends EventEmitter {
       this.replaceDecisions(run, ["ready"]);
       run.submissions.push(sub);
       this.touch(run);
+      // The builder is awake, the reply mentions unread messages, and the check result wakes it soon.
+      for (const item of run.outbox) if (item.kind === "wake" && item.state === "pending") item.state = "cancelled";
       this.event(run, "submitted", `Submitted ${short(commit)} as evidence for ${parsed.length} outcome${parsed.length > 1 ? "s" : ""}`, "builder", { submissionId: sub.id });
       this.save(run);
       setImmediate(() => this.runCheck(run, sub));
-      return { submissionId: sub.id, commit: short(commit), next: this.next(run).next };
+      return { submissionId: sub.id, commit: short(commit), next: this.next(run).next, ...this.unread(run) };
     });
   }
 
@@ -1744,15 +1746,17 @@ export class Studio extends EventEmitter {
     const items = [];
     for (const run of this.runs.values()) {
       if (run.legacy) continue;
-      let touched = false;
-      for (const item of run.outbox) {
-        if (items.length >= 6 || !this.due(run, item)) continue;
-        Object.assign(item, { state: "claimed", claimedBy: String(by).slice(0, 60), claimUntil: new Date(Date.now() + LEASE).toISOString() });
-        this.vouch(run, item);
-        items.push({ runId: run.id, itemId: item.id, tool: item.tool, args: item.args });
-        touched = true;
-      }
-      if (touched) this.save(run);
+      this.guard(run.id, () => {
+        const mine = [];
+        for (const item of run.outbox) {
+          if (items.length + mine.length >= 6 || !this.due(run, item)) continue;
+          Object.assign(item, { state: "claimed", claimedBy: String(by).slice(0, 60), claimUntil: new Date(Date.now() + LEASE).toISOString() });
+          this.vouch(run, item);
+          mine.push({ runId: run.id, itemId: item.id, tool: item.tool, args: item.args });
+        }
+        if (mine.length) this.save(run);
+        items.push(...mine);
+      });
     }
     return {
       items,

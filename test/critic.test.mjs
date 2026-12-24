@@ -479,8 +479,19 @@ test("whatever is refused at whatever point, memory and disk agree", async (t) =
   const agree = (what) => assert.deepEqual(JSON.parse(JSON.stringify(run)), JSON.parse(fs.readFileSync(path.join(ctx.runsDir, id, "run.json"), "utf8")), what);
   const sub = await submit(ctx, url, run);
   const key = ctx.studio.dispatcherKey();
+  const keep = ctx.studio.store;
+  ctx.studio.store = () => { throw new Error("disk full"); };
+  await ctx.agent("/api/outbox/claim", { key }, 500);
+  ctx.studio.store = keep;
+  agree("claim on a full disk");
   await ctx.agent("/api/outbox/claim", { key });
   const item = run.outbox.find((i) => i.kind === "launch_critic");
+  const real = ctx.studio.store;
+  ctx.studio.store = () => { throw new Error("disk full"); };
+  await ctx.agent("/api/runs", { title: "Phantom", goal: "A run that must not exist", threadId: "p" }, 500);
+  await ctx.lead(`${url}/explore`, { text: "An idea" }, 500);
+  ctx.studio.store = real;
+  assert.equal(ctx.studio.runs.size, 1);
   // The three the critic found.
   await ctx.agent(`${url}/outbox-done`, { key, itemId: item.id, ok: true, threadId: long }, 400);
   assert.equal(item.state, "claimed", "the same object is put back, not a copy");
@@ -509,5 +520,15 @@ test("whatever is refused at whatever point, memory and disk agree", async (t) =
     ctx.studio.store = store;
     agree(`${action} on a full disk`);
   }
+});
+
+test("a builder that is already at work is not woken again", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { run, url } = await agreed(ctx);
+  assert.ok(run.outbox.some((i) => i.kind === "wake" && i.state === "pending"));
+  const reply = await ctx.agent(`${url}/submit`, { commit: ctx.commit(), summary: "Neighbours grow.", knownGaps: "none known", claims: [{ outcomeId: "core", artifacts: [{ path: ctx.evidence("w.txt") }] }] });
+  assert.match(reply.unread, /1 new from the lead/);
+  assert.ok(!run.outbox.some((i) => i.kind === "wake" && i.state === "pending"));
+  await settled(run);
 });
 });
