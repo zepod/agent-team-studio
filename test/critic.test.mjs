@@ -310,4 +310,114 @@ test("the final decision lists gaps from every submission that carries proof", a
   assert.match(run.decisions.at(-1).detail, /Only tested one seed/);
 });
 
+
+// Regressions from the third critic.
+
+test("a pause holds until the lead resumes, whatever is answered meanwhile", async (t) => {
+  const ctx = await setup(t);
+  const { runId } = await ctx.agent("/api/runs", { title: "Forest", goal: "A forest that visibly responds", threadId: "b", outcomes });
+  const run = ctx.studio.get(runId);
+  const url = `/api/runs/${runId}`;
+  const decisionId = run.decisions[0].id;
+  await ctx.lead(`${url}/pause`, {});
+  await refused(ctx.agent(`${url}/answer`, { decisionId, choice: "agree", quote: "go" }, 409), /paused/);
+  await ctx.lead(`${url}/outcomes`, { outcomes });
+  assert.equal(run.status, "paused");
+  await ctx.lead(`${url}/resume`, {});
+  assert.equal(run.status, "running");
+  const solo = await agreed(ctx, { team: "solo" });
+  await submit(ctx, solo.url, solo.run);
+  const judging = solo.run.decisions.at(-1).id;
+  await ctx.lead(`${solo.url}/pause`, {});
+  await refused(ctx.lead(`${solo.url}/answer`, { decisionId: judging, choice: "met" }, 409), /paused/);
+  await ctx.lead(`${solo.url}/resume`, {});
+  await ctx.lead(`${solo.url}/answer`, { decisionId: judging, choice: "met" });
+  assert.equal(solo.run.outcomes[0].status, "proven");
+});
+
+test("taking back an answer on a paused run keeps it paused", async (t) => {
+  const ctx = await setup(t);
+  const { runId } = await ctx.agent("/api/runs", { title: "Forest", goal: "A forest that visibly responds", threadId: "b", outcomes });
+  const run = ctx.studio.get(runId);
+  const url = `/api/runs/${runId}`;
+  const decisionId = run.decisions[0].id;
+  await ctx.agent(`${url}/answer`, { decisionId, choice: "agree", quote: "go" });
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.lead(`${url}/dispute`, { decisionId });
+  assert.equal(run.status, "paused");
+  await ctx.lead(`${url}/resume`, {});
+  assert.equal(run.status, "agreeing");
+});
+
+test("a late verdict closes the question about a quiet critic", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run);
+  const goQuiet = async () => { sub.reviewStartedAt = new Date(Date.now() - 41 * 60_000).toISOString(); await ctx.studio.tick(); return run.decisions.at(-1); };
+  const quiet = await goQuiet();
+  assert.equal(quiet.kind, "critic");
+  const old = sub.token;
+  await ctx.lead(`${url}/answer`, { decisionId: quiet.id, choice: "self" });
+  await refused(ctx.agent(`${url}/packet`, { token: old }, 403), /replaced/);
+  await ctx.lead(`${url}/answer`, { decisionId: run.decisions.at(-1).id, choice: "met" });
+  assert.equal(ctx.studio.openDecisions(run).length, 0);
+  const second = await submit(ctx, url, run, ["core", "steady"]);
+  second.reviewStartedAt = new Date(Date.now() - 41 * 60_000).toISOString();
+  await ctx.studio.tick();
+  await judge(ctx, url, run, { core: "yes", steady: "no" });
+  assert.equal(ctx.studio.openDecisions(run).length, 0);
+  assert.equal((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).state, "choose");
+});
+
+test("a builder replaced while waiting is told so and takes no messages", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  await ctx.agent(`${url}/ask`, { question: "Which species first?", why: "Both are equally cheap to do.", options: [{ id: "a", label: "Oak", effect: "Starts with oak" }, { id: "b", label: "Birch", effect: "Starts with birch" }], recommended: "a" });
+  const waiting = ctx.agent(`${url}/next`, { threadId: "builder-1", waitSeconds: 10 });
+  await new Promise((r) => setTimeout(r, 100));
+  await ctx.lead(`${url}/replace-builder`, {});
+  assert.equal((await waiting).state, "replaced");
+  assert.equal((await ctx.agent(`${url}/next`, {})).state, "identify");
+  assert.ok((await ctx.agent(`${url}/next`, { threadId: "builder-2" })).messages.length);
+  assert.equal(ctx.studio.builder(run).threadId, "builder-2");
+});
+
+test("a critic Studio launched stays trusted after a long review", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run);
+  const key = ctx.studio.dispatcherKey();
+  const { items } = await ctx.agent("/api/outbox/claim", { key });
+  await ctx.agent(`${url}/outbox-done`, { key, itemId: items.find((i) => i.tool === "t3_thread_launch").itemId, ok: true, link: "[Critic](t3-thread://v2/e/real-critic)" });
+  assert.equal(sub.criticThreadId, "real-critic");
+  for (const i of run.outbox) i.at = new Date(Date.now() - 61 * 60_000).toISOString();
+  await ctx.lead(`${url}/tell`, { text: "Still there?" });
+  assert.ok(!run.outbox.some((i) => i.kind === "launch_critic"));
+  await judge(ctx, url, run, "yes", { threadId: undefined });
+  assert.equal(run.outcomes[0].proof.weak, false);
+});
+
+test("a bridge call that fails late revives nothing", async (t) => {
+  const pending = [];
+  const ctx = await setup(t, { env: bridgeEnv, options: { call: (tool) => new Promise((ok, no) => pending.push({ tool, ok, no })) } });
+  const { id, run, url } = await agreed(ctx);
+  await submit(ctx, url, run);
+  const until = async (test) => { for (let i = 0; i < 200 && !test(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(test()); };
+  const launch = () => pending.find((p) => p.tool === "t3_thread_launch");
+  while (!launch()) { if (pending.length) pending.shift().ok({}); await new Promise((r) => setTimeout(r, 10)); }
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.lead(`${url}/resume`, {});
+  launch().no(new Error("t3_thread_launch exited 1: 401 Unauthorized"));
+  await until(() => ctx.studio.route() === "none");
+  assert.equal(run.outbox.filter((i) => i.kind === "launch_critic" && i.state === "pending").length, 1);
+  pending.length = 0;
+  ctx.studio.bridgeBroken = "";
+  await ctx.lead(`${url}/pause`, {});
+  await until(() => pending.length);
+  await ctx.lead(`${url}/delete`, {});
+  pending[0].no(new Error("t3_thread_interrupt exited 1: Thread already closed"));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!fs.existsSync(path.join(ctx.runsDir, id)));
+});
 });

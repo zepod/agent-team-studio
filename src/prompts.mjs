@@ -26,5 +26,5 @@ Idea: ${idea}
 
 Give the lead the strongest version of the idea, what it would cost, what would show it is wrong, and a recommendation. Keep it short, then discuss.`;
 
-export const wake = (run, reason) =>
-  `Agent Team Studio, "${run.title}": ${reason}\n\nCall studio_next({ runId: "${run.id}" }) and continue from what it returns.`;
+export const wake = (run, reason, threadId) =>
+  `Agent Team Studio, "${run.title}": ${reason}\n\nCall studio_next({ runId: "${run.id}", threadId: "${threadId}" }) and continue from what it returns.`;

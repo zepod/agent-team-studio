@@ -401,7 +401,8 @@ export class Studio extends EventEmitter {
     if (run.agreedAt && sub && ["checking", "review"].includes(sub.status)) this.withdraw(run, sub, "The agreed outcomes changed");
     if (!run.agreedAt) {
       run.agreedAt = now();
-      run.status = "running";
+      if (run.status === "paused") run.pausedFrom = "running";
+      else run.status = "running";
     }
     this.trimTasks(run);
     this.replaceDecisions(run, ["brief", "brief_change", "ready", "critic", "judge", "approach", "limit"]);
@@ -470,8 +471,9 @@ export class Studio extends EventEmitter {
 
   /** via: "studio" when the lead clicked, "chat" when an agent quoted them. */
   async answer(id, input, actor) {
-    const run = this.live(id);
     return this.exclusive(id, () => {
+      const run = this.live(id);
+      if (run.status === "paused") fail("The run is paused. The lead has to resume it first.", 409);
       const decision =
         run.decisions.find((d) => d.id === input.decisionId) || fail(`No decision called ${input.decisionId}`, 404);
       if (decision.status !== "open") fail("That decision is no longer open.", 409);
@@ -483,6 +485,8 @@ export class Studio extends EventEmitter {
         if (!RELAYABLE.has(decision.kind)) fail("The lead has to answer this one in Studio. Give them the link.", 403);
         if (decision.needsClick) fail(`The lead has to answer this one in Studio: ${decision.needsClick}`, 403);
       }
+      if (decision.kind === "judge" && run.submissions.find((s) => s.id === decision.submissionId)?.status !== "review")
+        fail("That submission is no longer waiting for a verdict.", 409);
       if (option.needsText && !note) fail(`"${option.label}" needs a note saying what to change.`);
       if (actor !== "human") decision.quote = text(input.quote, "quote (the lead's exact words)", { min: 2, max: 1000 });
       this.checkpoint(run, decision);
@@ -596,7 +600,9 @@ export class Studio extends EventEmitter {
       const sub = this.current(run);
       if (["checking", "review"].includes(sub?.status)) this.withdraw(run, sub, "You had not agreed the outcomes");
       for (const d of this.openDecisions(run)) if (d.kind !== "question") d.status = "replaced";
+      const paused = run.status === "paused";
       Object.assign(run, structuredClone(decision.before));
+      if (paused) Object.assign(run, { status: "paused", pausedFrom: decision.before.status });
       this.trimTasks(run);
     }
     Object.assign(decision, { status: "open", disputed: true });
@@ -644,6 +650,8 @@ export class Studio extends EventEmitter {
       return { runId: id, state: "critic", next: "You judged this run. The builder uses studio_next. Finish with studio_verdict, then stop." };
     if (from && run.members.some((m) => m.replaced && m.threadId === from))
       return { runId: id, state: "replaced", next: "The lead replaced this builder thread. Stop work on this run and change nothing more." };
+    if (!from && run.members.some((m) => m.replaced))
+      return { runId: id, state: "identify", next: "A builder was replaced on this run. Call studio_next again with threadId set to this T3 thread's ID, so Studio knows which one you are." };
     const isNew = from && known?.threadId !== from;
     const member = this.join(run, "builder", input);
     if (input.doing) member.doing = maybe(input.doing, "doing", 200);
@@ -659,6 +667,8 @@ export class Studio extends EventEmitter {
     if (input.waitSeconds && view.wait && !view.messages) {
       this.save(run);
       await this.waitFor(run, Math.min(Number(input.waitSeconds) || 0, 50) * 1000);
+      if (this.runs.get(id) !== run || run.settled) return { runId: id, state: "closed", next: "This run is closed. Stop work on it." };
+      if (member.leftAt) return { runId: id, state: "replaced", next: "Another builder took over this run. Stop work on it and change nothing more." };
       member.lastSeenAt = now();
       for (const item of run.outbox)
         if (item.kind === "wake" && item.state === "pending" && item.threadId === member.threadId) item.state = "cancelled";
@@ -852,8 +862,8 @@ export class Studio extends EventEmitter {
   // Evidence
 
   async submit(id, input) {
-    const run = this.live(id);
     return this.exclusive(id, async () => {
+      const run = this.live(id);
       if (run.status !== "running") fail(`Cannot submit while the run is ${run.status}.`, 409);
       const blocked = this.blocking(run);
       if (blocked && blocked.kind !== "ready") fail(`Waiting for the lead: ${blocked.title}`, 409);
@@ -1024,14 +1034,19 @@ export class Studio extends EventEmitter {
     else this.launchCritic(run, sub);
   }
 
+  /** Shuts out whoever was judging: a new token, no pending launch and no open question about it. */
+  dropCritic(run, sub) {
+    this.replaceDecisions(run, ["critic", "judge"]);
+    for (const item of run.outbox)
+      if (item.kind === "launch_critic" && ["pending", "claimed", "failed", "held"].includes(item.state)) item.state = "cancelled";
+    sub.token = crypto.randomBytes(18).toString("base64url");
+    for (const key of ["openedAt", "criticThreadId", "criticLink", "criticModel", "startedByBuilder", "launchedByStudio"]) delete sub[key];
+  }
+
   launchCritic(run, sub) {
     if (!sub || sub.status !== "review") return;
-    for (const item of run.outbox)
-      if (item.kind === "launch_critic" && ["pending", "claimed", "failed"].includes(item.state)) item.state = "cancelled";
-    // A new token shuts out a critic that was replaced.
-    sub.token = crypto.randomBytes(18).toString("base64url");
+    this.dropCritic(run, sub);
     sub.reviewStartedAt = now();
-    for (const key of ["openedAt", "criticThreadId", "criticLink", "criticModel", "startedByBuilder"]) delete sub[key];
     this.push(run, "launch_critic", "t3_thread_launch", {
       title: `Critic · ${run.title} · ${sub.id}`.slice(0, 120),
       message: criticPrompt(run, sub),
@@ -1040,6 +1055,8 @@ export class Studio extends EventEmitter {
   }
 
   askLeadToJudge(run, sub) {
+    if (sub?.status !== "review") return;
+    this.dropCritic(run, sub);
     this.decide(run, {
       kind: "judge",
       title: "Look at the evidence and decide",
@@ -1097,8 +1114,8 @@ export class Studio extends EventEmitter {
   }
 
   async verdict(id, input) {
-    const run = this.live(id);
     return this.exclusive(id, () => {
+      const run = this.live(id);
       const sub = this.submissionByToken(run, input.token);
       if (run.status === "paused") fail("The run is paused. Stop here. A fresh critic starts when it resumes.", 409);
       if (!sub.openedAt) fail("Open the packet first with studio_packet.");
@@ -1141,8 +1158,7 @@ export class Studio extends EventEmitter {
         family: modelFamily(model),
         sameFamily: Boolean(builder?.model) && modelFamily(builder.model) === modelFamily(model),
         familyUnknown: !builder?.model,
-        startedByBuilder:
-          Boolean(sub.startedByBuilder) || !threadId || !run.outbox.some((i) => i.kind === "launch_critic" && i.submissionId === sub.id && ["claimed", "done"].includes(i.state)),
+        startedByBuilder: Boolean(sub.startedByBuilder) || !sub.launchedByStudio,
         approach,
         biggestProblem,
         findings,
@@ -1160,6 +1176,7 @@ export class Studio extends EventEmitter {
     run.reviews.push(record);
     sub.status = "judged";
     sub.reviewId = record.id;
+    this.replaceDecisions(run, ["critic", "judge"]);
     const fresh = [];
     const ordered = [...record.findings].sort(
       (a, b) => STAGES.indexOf(this.outcome(run, a.outcomeId).stage) - STAGES.indexOf(this.outcome(run, b.outcomeId).stage),
@@ -1534,7 +1551,7 @@ export class Studio extends EventEmitter {
     if (!member?.threadId || run.status === "paused") return;
     const pending = run.outbox.find((i) => i.kind === "wake" && i.state === "pending" && i.threadId === member.threadId);
     const reasons = [...(pending?.reasons || []), reason].slice(-4);
-    const body = wake(run, reasons.join("\n"));
+    const body = wake(run, reasons.join("\n"), member.threadId);
     const notBefore = new Date(Date.now() + delay).toISOString();
     if (pending) {
       pending.args.message = body;
@@ -1552,6 +1569,11 @@ export class Studio extends EventEmitter {
 
   route() {
     return hasBridge(this.env) && !(this.bridgeBroken && age(this.bridgeBrokenAt) < 10 * MINUTE) ? "bridge" : this.env.STUDIO_WEBHOOK_URL ? "webhook" : "none";
+  }
+
+  /** Studio's own route is starting this critic, so nobody on the team chose who judges. */
+  vouch(run, item) {
+    if (item.kind === "launch_critic") run.submissions.find((s) => s.id === item.submissionId).launchedByStudio = true;
   }
 
   offerToBuilder(item) {
@@ -1575,17 +1597,19 @@ export class Studio extends EventEmitter {
           if (route === "bridge") {
             item.state = "claimed";
             item.claimUntil = new Date(Date.now() + LEASE).toISOString();
+            this.vouch(run, item);
             try {
               const result = await this.call(item.tool, item.args, this.env);
               this.bridgeBroken = "";
               if (this.runs.get(run.id) !== run) continue;
               this.confirm(run, item, { ok: true, result });
             } catch (error) {
+              if (this.runs.get(run.id) !== run) continue;
               // Bridge credentials expire with the turn that started this process.
               if (BRIDGE_DOWN.test(error.message)) {
                 this.bridgeBroken = error.message;
                 this.bridgeBrokenAt = now();
-                item.state = "pending";
+                if (item.state === "claimed") item.state = "pending";
                 this.dispatchAgain = true;
               } else this.confirm(run, item, { ok: false, error: error.message });
             }
@@ -1639,11 +1663,11 @@ export class Studio extends EventEmitter {
     }
     item.state = "done";
     item.doneAt = now();
-    const threadId = threadIdOf(result.threadId || result.thread?.threadId || "");
     const link = result.link || result.thread?.link || "";
     const url = String(link).match(/t3-thread:\/\/[^)\s]+/)?.[0] || "";
+    const threadId = threadIdOf(result.threadId || result.thread?.threadId || url);
     if (item.kind === "launch_builder" && threadId) {
-      if (!this.builder(run)) this.join(run, "builder", { threadId, link: url, model: this.config.builder?.model });
+      if (!this.builder(run)?.threadId) this.join(run, "builder", { threadId, link: url, model: this.config.builder?.model });
     } else if (item.kind === "launch_critic") {
       const sub = run.submissions.find((s) => s.id === item.submissionId);
       if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.config.critic?.model || "" });
@@ -1671,6 +1695,7 @@ export class Studio extends EventEmitter {
       for (const item of run.outbox) {
         if (items.length >= 6 || !this.due(item)) continue;
         Object.assign(item, { state: "claimed", claimedBy: String(by).slice(0, 60), claimUntil: new Date(Date.now() + LEASE).toISOString() });
+        this.vouch(run, item);
         items.push({ runId: run.id, itemId: item.id, tool: item.tool, args: item.args });
         touched = true;
       }

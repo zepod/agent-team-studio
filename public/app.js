@@ -147,7 +147,8 @@ function renderStatus() {
       `<h1>Give the team a goal</h1>
        <p class="lead">You and the builder agree what counts as done. One agent builds. Studio runs the agreed check on every submission, and a critic from another model judges the evidence without hearing the builder's side. You are asked only when a decision is yours.</p>
        <p><button class="primary" data-do="new" data-key="empty-new">New goal</button></p>
-       <p class="muted">Project: ${esc(config.workspace)}. You can also ask an agent in T3 Code to start one.</p>`,
+       <p class="muted">Project: ${esc(config.workspace)}. You can also ask an agent in T3 Code to start one.</p>
+       ${config.problems?.length ? `<p class="note">Some saved goals could not be opened: ${config.problems.map(esc).join("; ")}</p>` : ""}`,
     );
     return;
   }
