@@ -420,4 +420,55 @@ test("a bridge call that fails late revives nothing", async (t) => {
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(!fs.existsSync(path.join(ctx.runsDir, id)));
 });
+
+// Regressions from the critic of the first live run.
+
+test("a refused call changes nothing, in memory or on disk", async (t) => {
+  const ctx = await setup(t);
+  const { id, run, url } = await agreed(ctx);
+  await ctx.agent(`${url}/outcomes`, { outcomes, reason: "It should also hold across seeds" });
+  await submit(ctx, url, run);
+  const sub = run.submissions[0];
+  await ctx.agent(`${url}/packet`, { token: sub.token });
+  const disk = () => JSON.parse(fs.readFileSync(path.join(ctx.runsDir, id, "run.json"), "utf8"));
+  const before = JSON.stringify(run);
+  const long = "x".repeat(700);
+  const finding = { outcomeId: "core", met: "yes", observation: "The neighbours are clearly taller.", triedToBreak: "Compared them unlabelled.", artifactIds: [sub.artifacts[0].id] };
+  for (const [action, body] of [
+    ["next", { threadId: "builder-1", doing: long }], ["next", { threadId: "builder-1", model: long }], ["next", { threadId: "builder-1", link: long }],
+    ["outcomes", { outcomes, reason: "no" }], ["outcomes", { outcomes: [], reason: long }],
+    ["verdict", { token: sub.token, threadId: "c", model: "gemini", approach: "sound", findings: [finding], link: long }],
+    ["task", { title: "A task", doneWhen: "x" }], ["risk", { title: "A risk", plan: "" }], ["report", { text: long + long }],
+  ])
+    await ctx.agent(`${url}/${action}`, body, 400);
+  assert.equal(JSON.stringify(run), before);
+  assert.deepEqual(disk(), JSON.parse(before));
+  await ctx.agent("/api/runs", { title: "Phantom", goal: "A run that must not exist", threadId: "p", model: long }, 400);
+  assert.equal(ctx.studio.runs.size, 1);
+});
+
+test("nothing starts during a pause, even when a launch fails or lands late", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { id, run, url } = await agreed(ctx);
+  const key = ctx.studio.dispatcherKey();
+  const claimed = async () => { await ctx.agent("/api/outbox/claim", { key }); return run.outbox.findLast((i) => i.kind === "launch_critic"); };
+  await submit(ctx, url, run);
+  const first = await claimed();
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.agent(`${url}/outbox-done`, { key, itemId: first.id, ok: false, error: "T3 was busy" });
+  assert.equal(first.state, "held");
+  await ctx.lead(`${url}/resume`, {});
+  const second = await claimed();
+  assert.equal(second.state, "claimed");
+  await ctx.lead(`${url}/pause`, {});
+  second.claimUntil = new Date(0).toISOString();
+  await ctx.studio.dispatch();
+  assert.equal(second.state, "held", "an expired claim waits for the lead too");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ctx.runsDir, id, "run.json"), "utf8")).outbox.find((i) => i.id === second.id).state, "held");
+  await ctx.lead(`${url}/resume`, {});
+  const third = await claimed();
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.agent(`${url}/outbox-done`, { key, itemId: third.id, ok: true, threadId: "late-critic" });
+  assert.ok(run.outbox.some((i) => i.kind === "interrupt" && i.threadId === "late-critic"), "a thread that opened anyway is stopped");
+});
 });

@@ -263,14 +263,13 @@ export class Studio extends EventEmitter {
         message: builderPrompt(run),
         ...this.place(run, this.config.builder),
       });
-    } else this.join(run, "builder", input);
-    if (input.outcomes) {
-      try {
-        this.proposeOutcomes(run, input, actor);
-      } catch (error) {
-        this.runs.delete(run.id);
-        throw error;
-      }
+    }
+    try {
+      if (actor !== "human") this.join(run, "builder", input);
+      if (input.outcomes) this.proposeOutcomes(run, input, actor);
+    } catch (error) {
+      this.runs.delete(run.id);
+      throw error;
     }
     this.save(run);
     this.dispatch();
@@ -286,7 +285,10 @@ export class Studio extends EventEmitter {
   }
 
   join(run, role, { threadId, link, model } = {}) {
+    // Everything that can be refused is checked before anything changes.
     const id = threadIdOf(threadId);
+    link = maybe(link, "link", 600);
+    model = maybe(model, "model", 100);
     let member = role === "builder" ? this.builder(run) : run.members.find((m) => m.role === role && m.threadId === id && id);
     if (role === "builder" && member?.threadId && id && member.threadId !== id) {
       if (run.members.some((m) => m.role === "critic" && m.threadId === id))
@@ -302,10 +304,10 @@ export class Studio extends EventEmitter {
       run.members.push(member);
     }
     if (id) member.threadId = id;
-    if (link) member.link = maybe(link, "link", 600);
+    if (link) member.link = link;
     if (!member.link && id && this.config.environmentId)
       member.link = `t3-thread://v2/${this.config.environmentId}/${encodeURIComponent(id)}`;
-    if (model) member.model = maybe(model, "model", 100);
+    if (model) member.model = model;
     member.lastSeenAt = now();
     delete member.nudgedAt;
     return member;
@@ -346,10 +348,10 @@ export class Studio extends EventEmitter {
       : checkCommand !== usual ? "it drops the usual check."
       : path.relative(run.repoPath, this.config.repoPath) ? "it works in a different project folder."
       : "";
-    for (const d of this.openDecisions(run))
-      if (d.kind === "brief" || d.kind === "brief_change") d.status = "replaced";
-    if (run.agreedAt && actor !== "human") {
-      const reason = text(input.reason, "reason (why the agreed outcomes should change)", { min: 15, max: 500 });
+    const reason =
+      run.agreedAt && actor !== "human" ? text(input.reason, "reason (why the agreed outcomes should change)", { min: 15, max: 500 }) : "";
+    this.replaceDecisions(run, ["brief", "brief_change"]);
+    if (reason) {
       return this.decide(run, {
         kind: "brief_change",
         title: "The builder wants to change what counts as done",
@@ -653,8 +655,9 @@ export class Studio extends EventEmitter {
     if (!from && run.members.some((m) => m.replaced))
       return { runId: id, state: "identify", next: "A builder was replaced on this run. Call studio_next again with threadId set to this T3 thread's ID, so Studio knows which one you are." };
     const isNew = from && known?.threadId !== from;
+    const doing = maybe(input.doing, "doing", 200);
     const member = this.join(run, "builder", input);
-    if (input.doing) member.doing = maybe(input.doing, "doing", 200);
+    if (doing) member.doing = doing;
     if (input.expectMinutes) {
       const minutes = Math.min(Math.max(Number(input.expectMinutes) || 0, 0), 240);
       member.quietUntil = new Date(Date.now() + minutes * MINUTE).toISOString();
@@ -970,7 +973,7 @@ export class Studio extends EventEmitter {
     sub.status = "withdrawn";
     sub.reason = reason;
     for (const item of run.outbox)
-      if (item.submissionId === sub.id && ["pending", "claimed"].includes(item.state)) item.state = "cancelled";
+      if (item.submissionId === sub.id && ["pending", "claimed", "held"].includes(item.state)) item.state = "cancelled";
   }
 
   /** A fault here must not take the server down or leave the run waiting for ever. */
@@ -1580,8 +1583,16 @@ export class Studio extends EventEmitter {
     return this.route() === "none" || item.state === "failed";
   }
 
-  due(item) {
-    if (item.state === "claimed" && Date.parse(item.claimUntil) < Date.now()) item.state = "pending";
+  /** Puts an item back in line. During a pause nothing but stopping a thread may go out. */
+  requeue(run, item) {
+    item.state = run.status !== "paused" || item.kind === "interrupt" ? "pending" : item.kind === "wake" ? "cancelled" : "held";
+  }
+
+  due(run, item) {
+    if (item.state === "claimed" && Date.parse(item.claimUntil) < Date.now()) {
+      this.requeue(run, item);
+      this.store(run);
+    }
     return item.state === "pending" && Date.parse(item.notBefore) <= Date.now();
   }
 
@@ -1592,7 +1603,7 @@ export class Studio extends EventEmitter {
       let notify = false;
       for (const run of [...this.runs.values()].filter((r) => !r.legacy)) {
         for (const item of run.outbox) {
-          if (!this.due(item)) continue;
+          if (!this.due(run, item)) continue;
           const route = this.route();
           if (route === "bridge") {
             item.state = "claimed";
@@ -1609,7 +1620,7 @@ export class Studio extends EventEmitter {
               if (BRIDGE_DOWN.test(error.message)) {
                 this.bridgeBroken = error.message;
                 this.bridgeBrokenAt = now();
-                if (item.state === "claimed") item.state = "pending";
+                if (item.state === "claimed") this.requeue(run, item);
                 this.dispatchAgain = true;
               } else this.confirm(run, item, { ok: false, error: error.message });
             }
@@ -1657,7 +1668,8 @@ export class Studio extends EventEmitter {
     if (!ok) {
       item.error = String(error || "Unknown error").slice(0, 300);
       item.tries += 1;
-      item.state = item.tries >= 3 ? "failed" : "pending";
+      if (item.tries >= 3 && run.status !== "paused") item.state = "failed";
+      else this.requeue(run, item);
       item.notBefore = new Date(Date.now() + 30_000).toISOString();
       return;
     }
@@ -1671,7 +1683,16 @@ export class Studio extends EventEmitter {
     } else if (item.kind === "launch_critic") {
       const sub = run.submissions.find((s) => s.id === item.submissionId);
       if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.config.critic?.model || "" });
-    } else if (item.kind === "explore")
+    }
+    // It was already on its way when the lead paused, so stop it too.
+    if (run.status === "paused" && threadId && item.kind.startsWith("launch_"))
+      this.push(run, "interrupt", "t3_thread_interrupt", {
+        threadId,
+        ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+        stop: true,
+        reason: "Paused in Agent Team Studio",
+      });
+    if (item.kind === "explore")
       this.event(run, "explore", "An idea thread is open", "studio", { link: url });
   }
 
@@ -1693,7 +1714,7 @@ export class Studio extends EventEmitter {
       if (run.legacy) continue;
       let touched = false;
       for (const item of run.outbox) {
-        if (items.length >= 6 || !this.due(item)) continue;
+        if (items.length >= 6 || !this.due(run, item)) continue;
         Object.assign(item, { state: "claimed", claimedBy: String(by).slice(0, 60), claimUntil: new Date(Date.now() + LEASE).toISOString() });
         this.vouch(run, item);
         items.push({ runId: run.id, itemId: item.id, tool: item.tool, args: item.args });
@@ -1721,12 +1742,14 @@ export class Studio extends EventEmitter {
     }
     this.confirm(run, item, { ok: input.ok, result: { threadId: input.threadId, link: input.link }, error: input.error });
     this.save(run);
+    this.dispatch();
     return { state: item.state };
   }
 
   retryOutbox(id, { itemId }, actor) {
     this.needHuman(actor);
     const run = this.live(id);
+    if (run.status === "paused") fail("The run is paused. Resume it first.", 409);
     const item = run.outbox.find((i) => i.id === itemId && i.state === "failed") || fail("Nothing to retry.", 404);
     Object.assign(item, { state: "pending", tries: 0, notBefore: now(), error: "" });
     delete item.notifiedAt;
