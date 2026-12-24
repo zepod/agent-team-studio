@@ -12,7 +12,9 @@ export const criticPrompt = (run, submission) => `You are an independent critic.
 
 1. Call studio_packet({ runId: "${run.id}", token: "${submission.token}" }). It gives you the agreed outcomes, the exact commit and frozen copies of the evidence.
 2. Open every artifact. Read the diff where it matters. Try to make each outcome's falsifier come true, and look for ways the evidence could pass while the goal fails.
-3. Call studio_verdict once with this thread's T3 ID and your model name.
+3. Call studio_verdict once.
+
+You may run read-only commands, or repeat the check in a temporary copy. Earlier verdicts are shown so you can tell a fixed problem from a new one. Judge for yourself, and do not invent a problem if the work holds up.
 
 Do not edit project files, contact the builder or start other agents. If the evidence cannot settle an outcome, answer "unclear". If the approach itself looks wrong, say so: that is more useful than a list of small fixes.`;
 

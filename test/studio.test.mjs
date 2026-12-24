@@ -10,7 +10,7 @@ import { agreed, judge, outcomes, setup, settled, submit } from "./helpers.mjs";
 
 const refused = async (promise, pattern) => assert.match((await promise).error, pattern);
 
-describe("studio", { concurrency: 6 }, () => {
+describe("studio", { concurrency: 10 }, () => {
 test("a goal goes from brief to proof to acceptance", async (t) => {
   const ctx = await setup(t);
   const { id, run, url } = await agreed(ctx);
@@ -68,7 +68,7 @@ test("evidence must exist, be committed and match an open stage", async (t) => {
   await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "core", artifacts: [{ path: path.join(ctx.repo, "../../../../../../..", "Windows/win.ini") }] }] }, 400), /inside the project|not found/);
   await refused(ctx.agent(`${url}/submit`, { ...body, commit: "deadbeef" }, 400), /does not exist/);
   await refused(ctx.agent(`${url}/submit`, { ...body, knownGaps: "" }, 400), /knownGaps/);
-  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "steady", artifacts: [{ path: file }] }] }, 409), /locked/);
+  await refused(ctx.agent(`${url}/submit`, { ...body, claims: [{ outcomeId: "steady", artifacts: [{ path: file }] }] }, 409), /Include evidence for "Trees respond/);
   await ctx.agent(`${url}/submit`, body);
   await settled(run);
   fs.writeFileSync(file, "changed later");
@@ -157,11 +157,11 @@ test("no progress stops the loop and a fresh start clears old proof", async (t) 
   const { run, url } = await agreed(ctx);
   await submit(ctx, url, run);
   await judge(ctx, url, run);
-  await submit(ctx, url, run, ["steady"]);
-  await judge(ctx, url, run, "no");
+  await submit(ctx, url, run, ["core", "steady"]);
+  await judge(ctx, url, run, { core: "yes", steady: "no" });
   assert.ok(!run.decisions.some((d) => d.kind === "approach"));
-  await submit(ctx, url, run, ["steady"]);
-  await judge(ctx, url, run, "unclear");
+  await submit(ctx, url, run, ["core", "steady"]);
+  await judge(ctx, url, run, { core: "yes", steady: "unclear" });
   const stop = run.decisions.at(-1);
   assert.equal(stop.kind, "approach");
   assert.equal((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).state, "waiting_for_lead");
@@ -223,9 +223,9 @@ test("pause stops the threads and resume starts a fresh critic", async (t) => {
   const ctx = await setup(t);
   const { run, url } = await agreed(ctx);
   const sub = await submit(ctx, url, run);
-  const claim = await ctx.agent("/api/outbox/claim", {});
+  const claim = await ctx.agent("/api/outbox/claim", { key: ctx.studio.dispatcherKey() });
   const launch = claim.items.find((i) => i.tool === "t3_thread_launch");
-  await ctx.agent(`${url}/outbox-done`, { itemId: launch.itemId, ok: true, threadId: "critic-t" });
+  await ctx.agent(`${url}/outbox-done`, { key: ctx.studio.dispatcherKey(), itemId: launch.itemId, ok: true, threadId: "critic-t" });
   assert.equal(sub.criticThreadId, "critic-t");
   const old = sub.token;
   await ctx.agent(`${url}/pause`, { reason: "PC needed" });
@@ -241,13 +241,13 @@ test("outbox items are leased, retried and reported when they fail", async (t) =
   const ctx = await setup(t);
   const { run, url } = await agreed(ctx);
   await submit(ctx, url, run);
-  const first = await ctx.agent("/api/outbox/claim", {});
+  const first = await ctx.agent("/api/outbox/claim", { key: ctx.studio.dispatcherKey() });
   assert.ok(first.items.length);
-  assert.equal((await ctx.agent("/api/outbox/claim", {})).items.length, 0, "claimed items are not handed out twice");
+  assert.equal((await ctx.agent("/api/outbox/claim", { key: ctx.studio.dispatcherKey() })).items.length, 0, "claimed items are not handed out twice");
   const item = run.outbox.find((i) => i.kind === "launch_critic");
   item.claimUntil = new Date(0).toISOString();
-  assert.equal((await ctx.agent("/api/outbox/claim", {})).items.length, 1, "a lost claim comes back");
-  for (let i = 0; i < 3; i++) await ctx.agent(`${url}/outbox-done`, { itemId: item.id, ok: false, error: "no such project" });
+  assert.equal((await ctx.agent("/api/outbox/claim", { key: ctx.studio.dispatcherKey() })).items.length, 1, "a lost claim comes back");
+  for (let i = 0; i < 3; i++) await ctx.agent(`${url}/outbox-done`, { key: ctx.studio.dispatcherKey(), itemId: item.id, ok: false, error: "no such project" });
   assert.equal(item.state, "failed");
   assert.equal((await ctx.lead(url)).headline.title, "Studio could not reach T3 Code");
   await ctx.lead(`${url}/retry`, { itemId: item.id });
@@ -265,7 +265,7 @@ test("a broken bridge falls back without losing the item", async (t) => {
   const next = await ctx.agent(`${url}/next`, { threadId: "builder-1" });
   assert.equal(next.state, "start_critic", "the builder is given the launch when nothing else can do it");
   await ctx.agent(`${url}/outbox-done`, { itemId: next.itemId, ok: true, threadId: "c" });
-  await judge(ctx, url, run);
+  await judge(ctx, url, run, "yes", { threadId: "c" });
   assert.equal(run.outcomes[0].proof.weak, true, "and the proof says so");
 });
 
@@ -388,5 +388,170 @@ test("the PC sleeps only after the team has been quiet for a while", async (t) =
   ctx.studio.pause(run.id, {}, "human");
   for (let i = 0; i < 8; i++) await later();
   assert.equal(slept, 1);
+});
+
+// Regressions from the independent critic's attack on the first version of this design.
+
+test("an agent cannot relay a verdict, an acceptance or a new command", async (t) => {
+  const ctx = await setup(t);
+  const solo = await ctx.agent("/api/runs", { title: "Solo", goal: "Prove something to myself", team: "solo", threadId: "b", outcomes: [outcomes[0]], checkCommand: "" });
+  const url = `/api/runs/${solo.runId}`;
+  const run = ctx.studio.get(solo.runId);
+  const relay = (choice) => ctx.agent(`${url}/answer`, { decisionId: run.decisions.at(-1).id, choice, quote: "ok" }, 403);
+  await refused(relay("agree"), /drops the usual check/);
+  await ctx.lead(`${url}/answer`, { decisionId: run.decisions[0].id, choice: "agree" });
+  await submit(ctx, url, run);
+  await refused(relay("met"), /answer this one in Studio/);
+  await ctx.lead(`${url}/answer`, { decisionId: run.decisions.at(-1).id, choice: "met" });
+  await refused(relay("accept"), /answer this one in Studio/);
+  const other = await ctx.agent("/api/runs", { title: "Cmd", goal: "Run a command of my own", threadId: "c", outcomes, checkCommand: "echo hi" });
+  await refused(ctx.agent(`/api/runs/${other.runId}/answer`, { decisionId: ctx.studio.get(other.runId).decisions[0].id, choice: "agree", quote: "ok" }, 403), /new command/);
+  const elsewhere = await ctx.agent("/api/runs", { title: "Else", goal: "Work in another folder", threadId: "d", outcomes, repoPath: ctx.home });
+  await refused(ctx.agent(`/api/runs/${elsewhere.runId}/answer`, { decisionId: ctx.studio.get(elsewhere.runId).decisions[0].id, choice: "agree", quote: "ok" }, 403), /different project folder/);
+});
+
+test("the builder cannot take the critic's token from the outbox", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
+  const { run, url } = await agreed(ctx);
+  const sub = await submit(ctx, url, run);
+  await refused(ctx.agent("/api/outbox/claim", {}, 403), /Only the T3 dispatcher/);
+  const item = run.outbox.find((i) => i.kind === "launch_critic");
+  await refused(ctx.agent(`${url}/outbox-done`, { itemId: item.id, ok: true, threadId: "mine" }, 403), /Only the T3 dispatcher/);
+  await ctx.agent("/api/outbox/claim", { key: ctx.studio.dispatcherKey() });
+  await ctx.agent(`${url}/outbox-done`, { key: ctx.studio.dispatcherKey(), itemId: item.id, ok: true, threadId: "real-critic" });
+  await refused(judgeRaw(ctx, url, sub, { threadId: "impostor" }), /different thread/);
+  const done = await judgeRaw(ctx, url, sub, {}, 200);
+  assert.ok(done.recorded, "the critic need not know its own thread ID");
+  assert.equal(run.reviews[0].threadId, "real-critic");
+  assert.equal(run.outcomes[0].proof.weak, false);
+});
+
+async function judgeRaw(ctx, url, sub, more, expect = 403) {
+  await ctx.agent(`${url}/packet`, { token: sub.token });
+  return ctx.agent(`${url}/verdict`, { token: sub.token, model: "gemini", approach: "sound", findings: [{ outcomeId: "core", met: "yes", observation: "The neighbours are clearly taller.", triedToBreak: "Compared them unlabelled.", artifactIds: [sub.artifacts[0].id] }], ...more }, expect);
+}
+
+test("the critic's diff covers everything since the last judged work", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  const base = run.baseCommit;
+  await submit(ctx, url, run, ["core"], ctx.commit("broken", "x"));
+  ctx.git("rm", "-q", "broken");
+  ctx.git("commit", "-q", "-m", "fix");
+  ctx.commit("src/hidden.js");
+  const sub = await submit(ctx, url, run, ["core"], ctx.commit("README.md"));
+  const packet = await ctx.agent(`${url}/packet`, { token: sub.token });
+  assert.ok(packet.diff.includes(base), "a failed check does not hide earlier commits");
+  await judge(ctx, url, run, "no");
+  const next = await submit(ctx, url, run, ["core"], ctx.commit("check.js", "process.exit(0)"));
+  const second = await ctx.agent(`${url}/packet`, { token: next.token });
+  assert.match(second.warning, /edits what the check runs.*check.js/);
+  assert.equal(second.judge[0].earlierVerdicts[0].met, "no");
+});
+
+test("a doubtful critic is heard even when everything passed", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx, { outcomes: [outcomes[0]] });
+  await submit(ctx, url, run);
+  await judge(ctx, url, run, "yes", { approach: "doubtful", biggestProblem: "The structure will not survive a second species." });
+  assert.equal(run.decisions.at(-1).kind, "ready");
+  assert.match(run.decisions.at(-1).detail, /doubts the approach.*second species/);
+});
+
+test("core and later outcomes can be proven in one submission, in order", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx);
+  await submit(ctx, url, run, ["core", "steady"]);
+  await judge(ctx, url, run, { core: "no", steady: "yes" });
+  assert.equal(run.outcomes[1].status, "unproven", "a later outcome does not count without the core");
+  await submit(ctx, url, run, ["core", "steady"]);
+  await judge(ctx, url, run);
+  assert.equal(run.decisions.at(-1).kind, "ready");
+});
+
+test("the agreed check can settle an objective outcome without a critic", async (t) => {
+  const ctx = await setup(t);
+  await refused(ctx.agent("/api/runs", { title: "X", goal: "A forest that responds", outcomes: [{ ...outcomes[0], judgedBy: "check" }] }, 400), /core outcome needs a critic/);
+  const { run, url } = await agreed(ctx, { outcomes: [outcomes[0], { ...outcomes[1], judgedBy: "check", scope: ["seeds"] }] });
+  await submit(ctx, url, run);
+  await judge(ctx, url, run);
+  await submit(ctx, url, run, ["steady"], ctx.commit("seeds/list.txt"));
+  assert.equal(run.outcomes[1].proof.by, "check");
+  assert.equal(run.decisions.at(-1).kind, "ready");
+  const sub = await submit(ctx, url, run, ["steady"], ctx.commit("check.js", "process.exit(0)//"));
+  assert.equal(sub.status, "review", "editing the check brings the critic back");
+});
+
+test("changing outcomes mid-flight leaves nothing stale or stuck", async (t) => {
+  const ctx = await setup(t);
+  const { run, url } = await agreed(ctx, { team: "solo" });
+  await submit(ctx, url, run);
+  const judgeDecision = run.decisions.at(-1);
+  await ctx.lead(`${url}/outcomes`, { outcomes: [{ ...outcomes[0], check: "A stricter check that nobody has run" }, outcomes[1]] });
+  await refused(ctx.lead(`${url}/answer`, { decisionId: judgeDecision.id, choice: "met" }, 409), /no longer open/);
+  assert.equal(run.outcomes[0].status, "unproven");
+  await submit(ctx, url, run);
+  await ctx.lead(`${url}/answer`, { decisionId: run.decisions.at(-1).id, choice: "met" });
+  await ctx.lead(`${url}/outcomes`, { outcomes: [{ ...outcomes[0], check: "A stricter check that nobody has run" }] });
+  assert.equal(run.decisions.at(-1).kind, "ready", "dropping the last open outcome finishes the goal");
+});
+
+test("taking back a relayed brief withdraws work in flight", async (t) => {
+  const ctx = await setup(t);
+  const { runId } = await ctx.agent("/api/runs", { title: "Forest", goal: "A forest that visibly responds", threadId: "b", outcomes });
+  const run = ctx.studio.get(runId);
+  const url = `/api/runs/${runId}`;
+  const decisionId = run.decisions[0].id;
+  await ctx.agent(`${url}/answer`, { decisionId, choice: "agree", quote: "go" });
+  await submit(ctx, url, run);
+  await ctx.lead(`${url}/dispute`, { decisionId });
+  assert.equal(run.submissions[0].status, "withdrawn");
+  await ctx.lead(`${url}/answer`, { decisionId, choice: "agree" });
+  assert.equal((await ctx.agent(`${url}/next`, { threadId: "b" })).state, "choose");
+});
+
+test("one failing thread does not switch off the bridge", async (t) => {
+  const bridge = { T3_ACP_MCP_CALL: "x", T3_ACP_MCP_NODE: "x", T3_ACP_MCP_ENDPOINT: "x", T3_ACP_MCP_AUTHORIZATION: "x" };
+  const calls = [];
+  const ctx = await setup(t, { env: bridge, options: { call: async (tool) => { calls.push(tool); if (tool === "t3_thread_interrupt") throw new Error("Thread already closed"); return { threadId: "new" }; } } });
+  const { run, url } = await agreed(ctx);
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.lead("/api/runs", { title: "Second", goal: "Another goal for the team" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(calls.includes("t3_thread_launch"));
+  assert.equal(ctx.studio.route(), "bridge");
+  assert.ok(!run.outbox.some((i) => i.state === "failed"));
+});
+
+test("without a route nobody is promised a wake", async (t) => {
+  const ctx = await setup(t);
+  const { url } = await agreed(ctx);
+  await ctx.agent(`${url}/submit`, { commit: ctx.commit(), summary: "Neighbours grow.", knownGaps: "none known", claims: [{ outcomeId: "core", artifacts: [{ path: ctx.evidence("w.txt") }] }] });
+  assert.match((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).next, /cannot wake|exactly these arguments/);
+  const { runId } = await ctx.lead("/api/runs", { title: "Mine", goal: "A goal from the dashboard" });
+  assert.equal((await ctx.lead(`/api/runs/${runId}`)).headline.title, "Start a builder thread");
+});
+
+test("a deleted run stays deleted and a rejection reason is not forgotten", async (t) => {
+  const ctx = await setup(t, { config: { checkCommand: 'node -e "setTimeout(()=>{},400)"' } });
+  const { id, run, url } = await agreed(ctx, { outcomes: [outcomes[0]] });
+  await submit(ctx, url, run);
+  await judge(ctx, url, run);
+  await ctx.lead(`${url}/answer`, { decisionId: run.decisions.at(-1).id, choice: "back", note: "Shadows flicker at sunset" });
+  await ctx.agent(`${url}/next`, { threadId: "builder-1" });
+  assert.match(JSON.stringify(await ctx.agent(`${url}/next`, { threadId: "builder-1" })), /Shadows flicker/);
+  await ctx.agent(`${url}/submit`, { commit: ctx.commit(), summary: "Fixed the shadows.", knownGaps: "none known", claims: [{ outcomeId: "core", artifacts: [{ path: ctx.evidence("d.txt") }] }] });
+  await ctx.lead(`${url}/pause`, {});
+  await ctx.lead(`${url}/delete`, {});
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.ok(!fs.existsSync(path.join(ctx.runsDir, id)));
+});
+
+test("the access link is shown only to the dashboard on this PC", async (t) => {
+  const ctx = await setup(t, { env: { STUDIO_ACCESS_TOKEN: "s3cret-value", STUDIO_PUBLIC_URL: "https://studio.example.com" } });
+  assert.ok(!JSON.stringify(await ctx.agent("/api/config")).includes("s3cret-value"));
+  await refused(ctx.agent("/api/remote", { show: true }, 403), /on the PC/);
+  assert.match((await ctx.lead("/api/remote", { show: true })).magicUrl, /s3cret-value/);
+  assert.equal((await fetch(`${ctx.base}/%E0%A4%A`)).status, 400);
 });
 });

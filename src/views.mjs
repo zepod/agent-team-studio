@@ -28,6 +28,7 @@ export function headline(studio, run) {
   const builder = studio.builder(run);
   if (studio.silent(run))
     return say("bad", "The builder has gone quiet", `No sign of life for ${duration(age(builder.lastSeenAt))}, even after a reminder.`);
+  if (!builder && studio.route() === "none") return say("you", "Start a builder thread", "Studio cannot open T3 threads by itself right now.");
   if (!builder) return say("work", "Starting the builder", "Waiting for its thread to check in.");
   if (run.status === "agreeing") return say("work", "The builder is working out what counts as done", "You will be asked to agree before any building starts.");
   const sub = studio.current(run);
@@ -62,7 +63,7 @@ export function detail(studio, run) {
     if (!proof?.weak) return "";
     const review = run.reviews.find((r) => r.id === proof.reviewId);
     if (review.sameFamily) return `The critic is also a ${review.family} model, so it may share the builder's blind spots.`;
-    if (review.startedByBuilder) return "The builder started this critic, because Studio could not.";
+    if (review.startedByBuilder) return "Studio did not start this critic itself, so it cannot vouch for who judged.";
     return "The builder's model is unknown, so independence was not confirmed.";
   };
   const member = studio.builder(run);
@@ -82,7 +83,7 @@ export function detail(studio, run) {
       route: studio.route(),
       wake: wakeItem?.state || "",
       failed: outbox.filter((i) => i.state === "failed").map((i) => ({ id: i.id, kind: i.kind, error: i.error })),
-      error: studio.webhookError || "",
+      error: studio.webhookError || (studio.route() === "none" ? studio.bridgeBroken : "") || "",
     },
     silent: studio.silent(run),
     criticPlan: studio.config.critic
@@ -114,6 +115,7 @@ export function brief(studio, run) {
     invariants: run.invariants,
     tasks: run.tasks.filter((t) => t.status !== "done").map(({ id, kind, title, status, doneWhen, dependsOn, outcomeIds }) => ({ id, kind, title, status, doneWhen, dependsOn, outcomeIds })),
     waitingForLead: studio.openDecisions(run).map((d) => ({ id: d.id, title: d.title, options: d.options.map((o) => `${o.id}: ${o.label}`) })),
+    leadSaid: studio.said(run),
     risks: run.risks.filter((r) => r.status !== "resolved").map(({ id, title, plan, status }) => ({ id, title, plan, status })),
     members: run.members.filter((m) => !m.leftAt).map(({ role, threadId, model }) => ({ role, threadId, model })),
   };

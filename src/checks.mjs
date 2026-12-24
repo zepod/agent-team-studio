@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,6 +21,21 @@ export function git(cwd, args, { env, timeout = 120_000 } = {}) {
           : resolve(stdout.trimEnd()),
     );
   });
+}
+
+export function headOf(dir) {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** Changed files that the check command names, or that sit beside a file it names. */
+export function touchedByCommand(files, command = "") {
+  const named = command.replaceAll("\\", "/").match(/[\w./-]+/g)?.filter((t) => /[./]/.test(t) && !t.startsWith("-") && !/^\.*$/.test(t)) || [];
+  const scope = named.flatMap((t) => (t.includes("/") ? [t, t.slice(0, t.lastIndexOf("/"))] : [t])).filter(Boolean);
+  return scope.length ? files.filter((f) => inScope(f, scope)) : [];
 }
 
 export async function isRepo(dir) {
@@ -87,7 +102,7 @@ function hashFile(file) {
   });
 }
 
-const SENSITIVE = /(^|[\\/])(\.env(\..*)?|\.git|\.ssh|id_[a-z0-9]+|.*\.(pem|key|pfx))([\\/]|$)/i;
+const SENSITIVE = /(^|[\\/])(\.env(\..*)?|\.git|\.ssh|\.aws|\.npmrc|\.netrc|credentials[^\\/]*|.*\.local\.json|id_(rsa|dsa|ecdsa|ed25519).*|.*\.(pem|key|pfx|keystore))([\\/]|$)/i;
 
 /** Copies evidence into the run so later edits cannot change what was judged. */
 export async function snapshot(repo, given, evidenceDir) {

@@ -177,15 +177,16 @@ function proposal(decision) {
   const changing = decision.kind === "brief_change";
   const rows = decision.proposal.outcomes.map((o) => {
     const old = now.get(o.id);
-    const mark = !changing ? "" : !old ? "New" : ["title", "check", "falsifier", "stage"].some((k) => old[k] !== o[k]) ? "Changed" : "Same";
+    const mark = !changing ? "" : !old ? "New" : ["title", "check", "falsifier", "stage", "judgedBy"].some((k) => old[k] !== o[k]) ? "Changed" : "Same";
     return `<li><b>${esc(o.title)}</b>${mark ? ` <span class="muted">${mark}</span>` : ""}
-      <dl><dt>Shown by</dt><dd>${esc(o.check)}</dd><dt>Not done if</dt><dd>${esc(o.falsifier)}</dd>${mark === "Changed" ? `<dt>Was</dt><dd>${esc(old.title)}. ${esc(old.check)} Not done if: ${esc(old.falsifier)}</dd>` : ""}</dl></li>`;
+      <dl><dt>Shown by</dt><dd>${esc(o.check)}</dd><dt>Not done if</dt><dd>${esc(o.falsifier)}</dd>${o.judgedBy === "check" ? "<dt>Settled by</dt><dd>The agreed check alone, without a critic</dd>" : ""}${mark === "Changed" ? `<dt>Was</dt><dd>${esc(old.title)}. ${esc(old.check)} Not done if: ${esc(old.falsifier)}</dd>` : ""}</dl></li>`;
   });
   const gone = changing ? state.run.outcomes.filter((o) => !decision.proposal.outcomes.some((p) => p.id === o.id)) : [];
   const command = decision.proposal.checkCommand;
   return `<ol class="proposal">${rows.join("")}</ol>
     ${gone.length ? `<p>Would be dropped: ${gone.map((o) => esc(o.title)).join("; ")}</p>` : ""}
-    <p>${command ? `On every submission Studio runs <code>${esc(command)}</code> on this PC.` : "No automatic check was proposed. Only the critic and you will judge the work."}</p>`;
+    <p>${command ? `On every submission Studio runs <code>${esc(command)}</code> on this PC.` : "No automatic check was proposed. Only the critic and you will judge the work."}${"usualCheck" in decision.proposal ? ` <b>${decision.proposal.usualCheck ? `Your usual check is <code>${esc(decision.proposal.usualCheck)}</code>.` : "This command is new, so read it before you agree."}</b>` : ""}</p>
+    ${decision.proposal.repoPath.toLowerCase() === state.config.repoPath.toLowerCase() ? "" : `<p>Works in <code>${esc(decision.proposal.repoPath)}</code>, not your usual project.</p>`}`;
 }
 
 function renderDecisions() {
@@ -239,9 +240,9 @@ function renderDigest() {
 
 function outcomeLine(o) {
   if (o.status === "proven")
-    return `Confirmed on ${commit(o.proof.commit) || "the submitted files"} by ${o.proof.by === "lead" ? "you" : esc(o.proof.model)}, ${ago(o.proof.at)}`;
+    return `Confirmed on ${commit(o.proof.commit) || "the submitted files"} by ${{ lead: "you", check: "the agreed check" }[o.proof.by] || esc(o.proof.model)}, ${ago(o.proof.at)}`;
   if (o.status === "recheck") return `Needs another look. ${esc(o.staleReason)}`;
-  if (o.locked) return "Starts once everything above is proven";
+  if (o.locked && !o.finding) return "Counts only once everything above is proven";
   if (o.status === "claimed") return "Marked done by the team itself";
   if (o.finding) return `${o.status === "failed" ? "Did not hold up" : "Not settled"}. ${esc(clip(o.finding, 220))}`;
   return "Not proven yet";
@@ -270,7 +271,7 @@ function renderOutcomes() {
                const thumb = files.findLast((a) => isImage(a.file));
                return `<details class="outcome is-${look}" data-key="outcome-${esc(o.id)}"><summary>${icon(look, words[look])}<span class="grow"><b>${esc(o.title)}</b><small>${outcomeLine(o)}</small></span>${thumb ? `<img src="${evidenceUrl(thumb.file)}" alt=""/>` : ""}</summary>
                  <div><dl><dt>Shown by</dt><dd>${esc(o.check)}</dd>${o.falsifier ? `<dt>Not done if</dt><dd>${esc(o.falsifier)}</dd>` : ""}
-                 ${finding ? `<dt>${review.by === "lead" ? "You saw" : "The critic saw"}</dt><dd>${esc(finding.observation)}</dd>${finding.triedToBreak ? `<dt>Tried to break it</dt><dd>${esc(finding.triedToBreak)}</dd>` : ""}` : o.legacy || (run.legacy && o.finding) ? `<dt>Note</dt><dd>${esc(o.finding)}</dd>` : ""}
+                 ${finding ? `<dt>${{ lead: "You saw", check: "The check showed" }[review.by] || "The critic saw"}</dt><dd>${esc(finding.observation)}</dd>${finding.triedToBreak ? `<dt>Tried to break it</dt><dd>${esc(finding.triedToBreak)}</dd>` : ""}` : o.legacy || (run.legacy && o.finding) ? `<dt>Note</dt><dd>${esc(o.finding)}</dd>` : ""}
                  ${o.weakReason ? `<dt>Weaker proof</dt><dd>${esc(o.weakReason)}</dd>` : ""}
                  ${o.scope?.length ? `<dt>Rechecked when</dt><dd>${o.scope.map((s) => `<code>${esc(s)}</code>`).join(" ")} change${o.scope.length === 1 ? "s" : ""}</dd>` : ""}</dl>
                  ${evidence(files)}${review?.link ? threadLink(review.link, "Open the critic's thread") : ""}</div></details>`;
@@ -288,7 +289,7 @@ function lastSubmission() {
   const review = state.run.reviews.find((r) => r.submissionId === sub.id);
   const check = !sub.check ? "The agreed check is running." : { passed: `The agreed check passed in ${Math.max(1, sub.check.seconds)} s.`, failed: "The agreed check failed.", blocked: "Studio could not run the agreed check.", none: "There is no automatic check." }[sub.check.status];
   return `<details class="submission" data-key="submission"><summary>Latest submission ${commit(sub.commit)}, ${ago(sub.at)}. ${check}</summary>
-    <div><p class="prose">${esc(sub.summary)}</p><p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>${review?.biggestProblem ? `<p><b>Biggest problem, per the critic.</b> ${esc(review.biggestProblem)}</p>` : ""}${sub.check?.tail ? `<pre>${esc(sub.check.tail)}</pre>` : ""}${evidence(sub.artifacts)}</div></details>`;
+    <div><p class="prose">${esc(sub.summary)}</p><p><b>Known gaps.</b> ${esc(sub.knownGaps)}</p>${sub.checkTouched?.length ? `<p><b>This change edits what the check runs</b>, so a pass proves less: ${sub.checkTouched.slice(0, 5).map((f) => `<code>${esc(f)}</code>`).join(", ")}</p>` : ""}${review?.biggestProblem ? `<p><b>Biggest problem, per the critic.</b> ${esc(review.biggestProblem)}</p>` : ""}${sub.check?.tail ? `<pre>${esc(sub.check.tail)}</pre>` : ""}${evidence(sub.artifacts)}</div></details>`;
 }
 
 function renderTeam() {
@@ -311,7 +312,7 @@ function renderTeam() {
      <ol class="map ${run.team}">
       ${node("builder", "Builder", builder?.model || config.builder || "Any model", turn === "builder" ? esc(active?.title || builder?.doing || (run.agreedAt ? "Choosing the next step" : "Drafting outcomes")) : "Waiting", builder ? `<span>${run.silent ? "Quiet since" : "Last seen"} ${ago(builder.lastSeenAt)}${quiet ? ", long job announced" : ""}</span>${threadLink(builder.link, "Open thread")}` : "<span>Not connected yet</span>")}
       ${node("check", "Agreed check", run.checkCommand ? "Run by Studio" : "None agreed", run.checkCommand ? (turn === "check" ? "Running" : sub?.check ? { passed: "Last one passed", failed: "Last one failed", blocked: "Could not run", none: "Not used" }[sub.check.status] : "Runs on each submission") : "The critic judges alone")}
-      ${run.team === "solo" ? "" : node("critic", "Critic", (turn === "critic" && sub.criticModel) || last?.model || config.critic || "Any model", turn === "critic" ? (sub.openedAt ? "Reading the evidence" : "Starting") : last ? `Last found: ${esc(clip(last.biggestProblem, 110))}` : "Starts fresh for each submission", `<span>${turn === "critic" ? "" : last ? ago(last.at) : ""}</span>${threadLink(turn === "critic" ? sub.criticLink : last?.link, "Open thread")}`)}
+      ${run.team === "solo" ? "" : node("critic", "Critic", (turn === "critic" && sub.criticModel) || last?.model || config.critic || "Any model", turn === "critic" ? (sub.openedAt ? "Reading the evidence" : "Starting") : last ? (last.biggestProblem ? `Last found: ${esc(clip(last.biggestProblem, 110))}` : "Last one held up") : "Starts fresh for each submission", `<span>${turn === "critic" ? "" : last ? ago(last.at) : ""}</span>${threadLink(turn === "critic" ? sub.criticLink : last?.link, "Open thread")}`)}
       ${node("lead", "You", run.team === "solo" ? "Judge and lead" : "Lead", asked ? "A decision is waiting above" : "Nothing needed")}
      </ol>
      ${scouts.length ? `<p class="scouts">Looking things up in parallel: ${scouts.map((s) => `${esc(s.doing)} ${s.link ? threadLink(s.link, "Open") : ""}`).join("; ")}</p>` : ""}
@@ -496,8 +497,9 @@ const ACTIONS = {
     await load();
     toast(armed ? "This PC will sleep once every team has been idle for about six minutes." : "The PC stays awake.");
   },
-  remote: () => {
-    const { remote, local } = state.config;
+  remote: async () => {
+    const { local } = state.config;
+    const remote = local ? await api("remote", { show: true }) : state.config.remote;
     const link = remote.magicUrl || remote.publicUrl;
     const el = $("#dialog");
     el.className = "";

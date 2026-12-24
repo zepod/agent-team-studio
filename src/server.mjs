@@ -228,7 +228,7 @@ export function createServer({
     const secret = token();
     if (!secret) return false;
     const bearer = String(req.headers.authorization || "");
-    if (bearer.startsWith("Bearer ") && safeEqual(bearer.slice(7).trim(), secret)) return true;
+    if (bearer.startsWith("Bearer ") && tokenMatches(req, bearer.slice(7).trim())) return true;
     return safeEqual(parseCookies(req.headers.cookie).studio_session, sessionDigest(secret));
   }
 
@@ -240,16 +240,16 @@ export function createServer({
     );
   }
 
-  let failures = [];
-  function guessingTooFast() {
-    failures = failures.filter((at) => Date.now() - at < 60_000);
-    return failures.length >= 10;
-  }
-  function tokenMatches(given) {
-    if (guessingTooFast()) throw new StudioError("Too many attempts. Wait a minute.", 429);
-    const ok = safeEqual(given, token());
-    if (!ok) failures.push(Date.now());
-    return ok;
+  /** Counted per address, so one noisy device does not lock the lead out. */
+  const failures = new Map();
+  function tokenMatches(req, given) {
+    const peer = req.headers["cf-connecting-ip"] || req.socket.remoteAddress;
+    const recent = (failures.get(peer) || []).filter((at) => Date.now() - at < 60_000);
+    if (recent.length >= 10) throw new StudioError("Too many attempts. Wait a minute.", 429);
+    if (safeEqual(given, token())) return true;
+    if (failures.size > 1000) failures.clear();
+    failures.set(peer, [...recent, Date.now()]);
+    return false;
   }
 
   const page = (res, status, message) => {
@@ -276,13 +276,13 @@ export function createServer({
       if (!local) {
         if (!token()) throw new StudioError("Remote access is off: STUDIO_ACCESS_TOKEN is not set", 403);
         if (route === "GET /" && url.searchParams.has("token")) {
-          if (!tokenMatches(url.searchParams.get("token"))) return page(res, 401, "That access token is not valid.");
+          if (!tokenMatches(req, url.searchParams.get("token"))) return page(res, 401, "That access token is not valid.");
           openSession(req, res);
           res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
           return res.end();
         }
         if (route === "POST /api/auth/login") {
-          if (!tokenMatches((await readBody(req)).token)) throw new StudioError("That access token is not valid.", 401);
+          if (!tokenMatches(req, (await readBody(req)).token)) throw new StudioError("That access token is not valid.", 401);
           openSession(req, res);
           return sendJson(res, 200, { ok: true });
         }
@@ -321,7 +321,7 @@ export function createServer({
           recipes: Object.values(recipes),
           route: studio.route(),
           sleep: studio.sleep,
-          remote: remoteStatus(local),
+          remote: remoteStatus(false),
           local,
           problems: studio.problems,
         });
@@ -334,6 +334,7 @@ export function createServer({
       if (route === "POST /api/sleep") return sendJson(res, 200, studio.setSleep(body, actor));
       if (route === "POST /api/remote") {
         if (!local || actor !== "human") throw new StudioError("Change remote access on the PC that runs Studio.", 403);
+        if (body.show) return sendJson(res, 200, remoteStatus(true));
         if (body.enabled) {
           ensureAccessToken(envFile, env);
           await tunnel.start(server.address().port);
@@ -365,7 +366,7 @@ export function createServer({
       }
       throw new StudioError("Not found", 404);
     } catch (error) {
-      const status = error.status || 500;
+      const status = error.status || (error instanceof URIError ? 400 : 500);
       if (status === 500) console.error(error);
       if (!res.headersSent) sendJson(res, status, { error: error.message });
       else res.end();

@@ -25,7 +25,7 @@ Copy `config/workspace.json` to `config/workspace.local.json` and set your proje
 4. **Judge.** If the check passes, Studio starts a new critic thread. It gets the outcomes, the diff and the frozen evidence. The builder's summary is held back.
 5. **Decide.** Studio works out what the verdict proves. When everything holds, you accept it or send it back.
 
-Core outcomes come first. Reliability and polish stay locked until the core is proven.
+Core outcomes come first. Later ones count only once the core is proven, though one submission can prove both. Outcomes a command can settle, such as "all tests pass", can skip the critic if you agree to that. Core outcomes never can.
 
 ## What Studio enforces
 
@@ -35,7 +35,7 @@ Core outcomes come first. Reliability and polish stay locked until the core is p
 | Proof belongs to a commit. Changing a file in an outcome's scope reopens it. | Old proof does not describe new code. |
 | Two rounds without new proof, or a critic who doubts the approach, stop the loop and ask you. | Patching a bad approach costs more than restarting it. |
 | Only the dashboard can resume, extend, accept or change agreed outcomes. | An agent under pressure will loosen its own limits. |
-| An agent may pass on what you said in chat, with your words quoted. You can take it back. | You should not have to leave the conversation to say yes. |
+| An agent may pass on your chat answer to a question or to the proposed outcomes, with your words quoted. You can take it back. Verdicts, acceptance, new commands and new folders need your click. | You should not have to leave the conversation for small answers, and "looks good" in chat is not a sign-off. |
 | One process writes. If it is down, tools fail and say so. | Two writers lose work. |
 
 **Limits.** These rules stop agents drifting, not one that is trying to deceive you: anything that can run programs on your PC could imitate the dashboard. The check command runs with your rights, so read it before you agree. Role limits, such as the critic not editing, are instructions rather than file permissions.

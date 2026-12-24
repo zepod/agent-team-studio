@@ -22,6 +22,7 @@ const outcome = obj(
     title: str("The result in the lead's words"),
     check: str("How anyone can see that it is true"),
     falsifier: str("What would show it only looks done"),
+    judgedBy: { ...pick("critic", "check"), description: "check: the agreed command alone settles it. Not for core." },
     scope: arr(str(), "Files or folders that can affect it. Later changes outside them keep its proof."),
   },
   ["title", "check", "falsifier"],
@@ -50,7 +51,7 @@ export const TOOLS = [
   }, ["runId", "outcomes"]),
   tool("studio_task", "Add or update a task. One active build task. Up to three active read-only scouts, which may run in parallel.", {
     runId, id: str("Omit to add"), title: str(), kind: pick("build", "scout"), status: pick("next", "active", "done", "parked"),
-    doneWhen: str(), outcomeIds: arr(str()), dependsOn: arr(str()), note: str(),
+    doneWhen: str("Required to add"), outcomeIds: arr(str(), "Required for build tasks"), dependsOn: arr(str()), note: str(),
     threadId: str("Scout's thread, if any"), model: str("Scout's model"),
   }, ["runId"]),
   tool("studio_submit", "Submit committed work as evidence. Studio freezes the files, runs the agreed check on that commit and starts a fresh critic.", {
@@ -75,14 +76,14 @@ export const TOOLS = [
       artifactIds: arr(str()),
     }, ["outcomeId", "met", "observation", "triedToBreak"])),
     approach: { ...pick("sound", "doubtful"), description: "doubtful: more patches will not get there" },
-    biggestProblem: str(),
-  }, ["runId", "token", "threadId", "model", "findings", "approach", "biggestProblem"]),
+    biggestProblem: str("Leave out if everything held up and the approach is sound"),
+  }, ["runId", "token", "model", "findings", "approach"]),
   tool("studio_ask", "Ask the lead for a decision only they can make. Not for facts you can look up.", {
     runId, question: str(), why: str("What you found and the tradeoff"),
-    options: arr(obj({ id: str(), label: str(), effect: str("What happens if they choose it") }, ["label", "effect"])),
+    options: arr(obj({ id: str(), label: str(), effect: str("What happens if they choose it") }, ["id", "label", "effect"])),
     recommended: str("Option ID"), blocking: { type: "boolean", description: "Default true" },
   }, ["runId", "question", "why", "options", "recommended"]),
-  tool("studio_relay", "Pass on a decision the lead gave you in chat. Shown to them as relayed, and they can take it back.", {
+  tool("studio_relay", "Pass on the lead's chat answer to a question or to the proposed outcomes. They see it as relayed and can take it back. Verdicts and acceptance need their own click in Studio.", {
     runId, decisionId: str(), choice: str("Option ID"), quote: str("Their exact words"), note: str(),
   }, ["runId", "decisionId", "choice", "quote"]),
   tool("studio_report", "Tell the lead something that changed, in one to three plain sentences.", {
@@ -92,8 +93,8 @@ export const TOOLS = [
     runId, id: str("Omit to add"), title: str(), plan: str(), status: pick("open", "watching", "resolved"), resolution: str(),
   }, ["runId"]),
   tool("studio_pause", "Stop the team. Only the lead can resume.", { runId, reason: str() }, ["runId", "reason"]),
-  tool("studio_outbox", "Dispatcher: claim T3 actions Studio is waiting on, then confirm each one.", {
-    action: pick("claim", "done", "failed"), runId, itemId: str(), threadId: str("New thread's ID"), link: str(), error: str(),
+  tool("studio_outbox", "Only for the T3 dispatcher, or when studio_next tells you to confirm a critic launch.", {
+    action: pick("claim", "done", "failed"), key: str("Dispatcher key"), runId, itemId: str(), threadId: str("New thread's ID"), link: str(), error: str(),
   }, ["action"]),
 ];
 
@@ -155,7 +156,7 @@ export async function callTool(name, args = {}) {
     case "studio_relay":
       return request("POST", pathOf(args, "answer"), body);
     case "studio_outbox":
-      if (args.action === "claim") return request("POST", "/api/outbox/claim", {});
+      if (args.action === "claim") return request("POST", "/api/outbox/claim", { key: args.key });
       return request("POST", pathOf(args, "outbox-done"), { ...body, ok: args.action === "done" });
     default: {
       if (!TOOLS.some((t) => t.name === name)) throw new Error(`Unknown tool: ${name}`);

@@ -16,6 +16,8 @@ const CRITIC_QUIET = 40 * MINUTE;
 const WAKE_DELAY = 15_000;
 const MAX_SCOUTS = 3;
 const NO_PROGRESS = 2;
+/** What an agent may pass on from chat. Verdicts, acceptance and looser limits need the lead's own click. */
+const RELAYABLE = new Set(["brief", "question"]);
 
 export class StudioError extends Error {
   constructor(message, status = 400) {
@@ -193,15 +195,22 @@ export class Studio extends EventEmitter {
     return run.attempts.at(-1);
   }
 
-  /** A stage opens when every earlier outcome has been proven. A missing core outcome keeps it shut. */
+  earlier(run, stage) {
+    return run.outcomes.filter((o) => STAGES.indexOf(o.stage) < STAGES.indexOf(stage));
+  }
+
+  /** A stage opens when every earlier outcome is proven. A missing core outcome keeps it shut. */
   stageOpen(run, stage) {
-    const index = STAGES.indexOf(stage);
-    if (index === 0) return true;
-    const earlier = run.outcomes.filter((o) => STAGES.indexOf(o.stage) < index);
-    return (
-      earlier.some((o) => o.stage === "core") &&
-      earlier.every((o) => o.status === "proven" || o.status === "recheck")
-    );
+    const earlier = this.earlier(run, stage);
+    return stage === "core" || (earlier.some((o) => o.stage === "core") && earlier.every((o) => o.status === "proven"));
+  }
+
+  /** Earlier outcomes still missing from a slice of work. Doing them together is fine. */
+  missing(run, ids, stale = new Map()) {
+    for (const id of ids)
+      for (const o of this.earlier(run, this.outcome(run, id).stage))
+        if ((o.status !== "proven" || stale.has(o.id)) && !ids.includes(o.id)) return o;
+    return null;
   }
 
   // Starting and agreeing
@@ -242,6 +251,7 @@ export class Studio extends EventEmitter {
       limits: { rounds: 8 },
     };
     if (!fs.existsSync(run.repoPath)) fail(`Project folder not found: ${run.repoPath}`);
+    run.baseCommit = checks.headOf(run.repoPath);
     this.runs.set(run.id, run);
     this.event(run, "started", "Goal set", actor === "human" ? "lead" : "builder");
     if (actor === "human") {
@@ -312,9 +322,11 @@ export class Studio extends EventEmitter {
         check: text(o.check, `Outcome ${id} check`, { min: 15, max: 500 }),
         falsifier: text(o.falsifier, `Outcome ${id} falsifier`, { min: 15, max: 400 }),
         stage: oneOf(o.stage || "core", STAGES, `Outcome ${id} stage`),
+        judgedBy: oneOf(o.judgedBy || "critic", ["critic", "check"], `Outcome ${id} judgedBy`),
         scope: list(o.scope).map((s) => text(s, "scope", { max: 200 })).slice(0, 12),
       };
     });
+    if (outcomes.some((o) => o.stage === "core" && o.judgedBy === "check")) fail("A core outcome needs a critic. A command alone is too easy to satisfy without meeting the goal.");
     if (!outcomes.some((o) => o.stage === "core")) fail("At least one outcome must be core: the thing that makes the goal true.");
     return outcomes;
   }
@@ -323,7 +335,14 @@ export class Studio extends EventEmitter {
     const outcomes = this.parseOutcomes(input.outcomes);
     const checkCommand =
       input.checkCommand === undefined ? run.checkCommand : maybe(input.checkCommand, "checkCommand", 500);
-    const proposal = { outcomes, checkCommand, repoPath: run.repoPath };
+    const usual = this.config.checkCommand || "";
+    const proposal = { outcomes, checkCommand, repoPath: run.repoPath, ...(checkCommand !== usual && { usualCheck: usual }) };
+    if (outcomes.some((o) => o.judgedBy === "check") && !checkCommand) fail("An outcome judged by the check needs a checkCommand.");
+    const needsClick =
+      checkCommand && checkCommand !== usual ? "it lets Studio run a new command on this PC."
+      : checkCommand !== usual ? "it drops the usual check."
+      : path.relative(run.repoPath, this.config.repoPath) ? "it works in a different project folder."
+      : "";
     for (const d of this.openDecisions(run))
       if (d.kind === "brief" || d.kind === "brief_change") d.status = "replaced";
     if (run.agreedAt && actor !== "human") {
@@ -352,6 +371,7 @@ export class Studio extends EventEmitter {
       title: "Agree what counts as done",
       detail: "Work is judged only against these outcomes. Once you agree, the builder cannot change them without asking you.",
       proposal,
+      needsClick,
       options: [
         { id: "agree", label: "Agree and start", effect: "Locks the outcomes and check command. The builder starts." },
         { id: "change", label: "Ask for changes", effect: "Sends your note to the builder, who proposes again.", needsText: true },
@@ -363,7 +383,7 @@ export class Studio extends EventEmitter {
   applyBrief(run, { outcomes, checkCommand }) {
     const before = new Map(run.outcomes.map((o) => [o.id, o]));
     const same = (a, b) =>
-      ["title", "check", "falsifier", "stage"].every((k) => a[k] === b[k]) &&
+      ["title", "check", "falsifier", "stage", "judgedBy"].every((k) => a[k] === b[k]) &&
       JSON.stringify(a.scope) === JSON.stringify(b.scope);
     const commandChanged = checkCommand !== run.checkCommand;
     run.outcomes = outcomes.map((o) => {
@@ -380,8 +400,13 @@ export class Studio extends EventEmitter {
       run.agreedAt = now();
       run.status = "running";
     }
-    for (const d of this.openDecisions(run)) if (["brief", "brief_change", "ready"].includes(d.kind)) d.status = "replaced";
+    this.replaceDecisions(run, ["brief", "brief_change", "ready", "critic", "judge", "approach", "limit"]);
     this.event(run, "agreed", "Outcomes agreed", "lead");
+    if (run.outcomes.every((o) => o.status === "proven")) this.markReady(run);
+  }
+
+  replaceDecisions(run, kinds) {
+    for (const d of this.openDecisions(run)) if (kinds.includes(d.kind)) d.status = "replaced";
   }
 
   // Decisions: the only way the team waits for a person
@@ -440,6 +465,10 @@ export class Studio extends EventEmitter {
         decision.options.find((o) => o.id === input.choice) ||
         fail(`choice must be one of: ${decision.options.map((o) => o.id).join(", ")}`);
       const note = maybe(input.note, "note", 2000);
+      if (actor !== "human") {
+        if (!RELAYABLE.has(decision.kind)) fail("The lead has to answer this one in Studio. Give them the link.", 403);
+        if (decision.needsClick) fail(`The lead has to answer this one in Studio: ${decision.needsClick}`, 403);
+      }
       if (option.needsText && !note) fail(`"${option.label}" needs a note saying what to change.`);
       if (actor !== "human") decision.quote = text(input.quote, "quote (the lead's exact words)", { min: 2, max: 1000 });
       this.checkpoint(run, decision);
@@ -462,7 +491,7 @@ export class Studio extends EventEmitter {
 
   /** Enough state to undo an answer the lead says they never gave. */
   checkpoint(run, decision) {
-    if (decision.kind === "question") return;
+    if (decision.kind !== "brief") return;
     decision.before = structuredClone({
       status: run.status,
       agreedAt: run.agreedAt,
@@ -510,7 +539,7 @@ export class Studio extends EventEmitter {
       case "ready:back":
         this.attempt(run).sentBack = (this.attempt(run).sentBack || 0) + 1;
         for (const o of run.outcomes) o.status = o.status === "proven" ? "recheck" : o.status;
-        for (const o of run.outcomes) if (o.status === "recheck") o.staleReason = "You sent the result back";
+        for (const o of run.outcomes) if (o.status === "recheck") o.staleReason = `The lead sent it back: "${note}"`;
         return tell(`Not accepted yet: "${note}"`);
       case "critic:relaunch":
         return this.launchCritic(run, this.current(run));
@@ -519,6 +548,7 @@ export class Studio extends EventEmitter {
       case "judge:met":
       case "judge:not_met": {
         const sub = run.submissions.find((s) => s.id === decision.submissionId);
+        if (sub?.status !== "review") fail("That submission is no longer waiting for a verdict.", 409);
         return this.settleReview(run, sub, {
           by: "lead",
           model: "",
@@ -543,7 +573,12 @@ export class Studio extends EventEmitter {
     const run = this.live(id);
     const decision = run.decisions.find((d) => d.id === decisionId);
     if (!decision || decision.via !== "chat" || decision.status !== "answered") fail("Nothing to undo there.", 409);
-    if (decision.before) Object.assign(run, structuredClone(decision.before));
+    if (decision.before) {
+      const sub = this.current(run);
+      if (["checking", "review"].includes(sub?.status)) this.withdraw(run, sub, "You had not agreed the outcomes");
+      for (const d of this.openDecisions(run)) if (d.kind !== "question") d.status = "replaced";
+      Object.assign(run, structuredClone(decision.before));
+    }
     Object.assign(decision, { status: "open", disputed: true });
     for (const key of ["choice", "note", "answeredAt", "via", "before"]) delete decision[key];
     this.event(run, "disputed", `You took back a relayed answer: ${decision.title}`, "lead");
@@ -596,6 +631,7 @@ export class Studio extends EventEmitter {
     } else delete member.quietUntil;
     for (const item of run.outbox)
       if (item.kind === "wake" && item.state === "pending" && item.threadId === member.threadId) item.state = "cancelled";
+    if (isNew && known) for (const m of run.messages.slice(-4)) if (m.status === "seen") m.status = "sent";
     if (isNew) this.event(run, "joined", `Builder joined${member.model ? `: ${member.model}` : ""}`, "builder");
     let view = this.next(run);
     if (input.waitSeconds && view.wait && !view.messages) {
@@ -609,6 +645,11 @@ export class Studio extends EventEmitter {
     for (const m of run.messages) if (m.status === "sent") Object.assign(m, { status: "seen", seenAt: now() });
     this.save(run);
     return view;
+  }
+
+  /** Recent words from the lead, for a thread that joined late or lost its memory. */
+  said(run) {
+    return run.messages.slice(-4).map((m) => m.text);
   }
 
   waitFor(run, ms) {
@@ -637,12 +678,14 @@ export class Studio extends EventEmitter {
       next,
       ...extra,
     });
+    const later = this.route() === "none" ? "Call studio_next with waitSeconds 50 until that changes. Studio cannot wake this thread." : "End your turn. Studio wakes you.";
     const board = {
       outcomes: run.outcomes.map((o) => ({
         id: o.id,
         stage: o.stage,
         title: o.title,
-        status: this.stageOpen(run, o.stage) ? o.status : "locked",
+        status: o.status,
+        ...(o.status !== "proven" && { check: o.check, falsifier: o.falsifier }),
         ...(o.finding && o.status !== "proven" && { finding: o.finding }),
         ...(o.status === "recheck" && { why: o.staleReason }),
       })),
@@ -656,10 +699,11 @@ export class Studio extends EventEmitter {
     if (run.status === "agreeing") {
       if (this.openDecisions(run).some((d) => d.kind === "brief"))
         return out("waiting_for_lead", "Your proposed outcomes are waiting for the lead. Summarise them in chat in two or three lines, then end your turn. If the lead agrees in chat, pass their exact words to studio_relay.", { wait: true, decisionId: this.blocking(run)?.id });
-      return out("propose", "Read enough of the project to understand the goal, then call studio_outcomes with one to six outcomes. Each needs a check and a falsifier, meaning what would show it only looks done.", {
+      return out("propose", "Read enough of the project to understand the goal, then call studio_outcomes with one to six outcomes. Each needs a check and a falsifier, meaning what would show it only looks done. You may prototype on a throwaway branch first.", {
         goal: run.goal,
         invariants: run.invariants,
         checkCommand: run.checkCommand || "none set: propose one",
+        ...(this.said(run).length && { leadSaid: this.said(run) }),
         examples: this.recipes[run.recipe]?.examples || [],
       });
     }
@@ -668,7 +712,7 @@ export class Studio extends EventEmitter {
       return out("waiting_for_lead", `Waiting for the lead: "${blocked.title}". Tell them in chat in one or two lines, then end your turn. Do not work around it.`, { wait: true, decisionId: blocked.id, options: blocked.options.map((o) => o.id) });
     const sub = this.current(run);
     if (sub?.status === "checking")
-      return out("checking", `Studio is running the agreed check on ${short(sub.commit)}. Call studio_next with waitSeconds 50, or end your turn and Studio will wake you.`, { wait: true });
+      return out("checking", `Studio is running the agreed check on ${short(sub.commit)}. ${later}`, { wait: true });
     if (sub?.status === "review") {
       const relay = run.outbox.find((i) => i.kind === "launch_critic" && ["pending", "failed"].includes(i.state) && this.offerToBuilder(i));
       if (relay)
@@ -677,7 +721,7 @@ export class Studio extends EventEmitter {
           tool: relay.tool,
           args: relay.args,
         });
-      return out("in_review", "The critic is judging your submission. Do not explain it to them or change that commit. End your turn, and Studio will wake you with the verdict.", { wait: true });
+      return out("in_review", `The critic is judging your submission. Do not explain it to them or change that commit. ${later}`, { wait: true });
     }
     if (blocked)
       return out("waiting_for_lead", "Every outcome is proven. Tell the lead it is ready to look at, then end your turn.", { wait: true, decisionId: blocked.id });
@@ -688,7 +732,7 @@ export class Studio extends EventEmitter {
     const active = run.tasks.find((t) => t.kind === "build" && t.status === "active");
     if (active)
       return out("build", `Continue "${active.title}". Done when: ${active.doneWhen || "its outcomes hold"}. Commit, then submit evidence with studio_submit.`, board);
-    const open = run.outcomes.filter((o) => o.status !== "proven" && this.stageOpen(run, o.stage));
+    const open = run.outcomes.filter((o) => o.status !== "proven" && (o.status === "recheck" || this.stageOpen(run, o.stage)));
     const target = open.find((o) => o.finding) || open[0];
     return out(
       "choose",
@@ -726,8 +770,8 @@ export class Studio extends EventEmitter {
         if (run.status !== "running") fail("Building starts after the lead agrees the outcomes. Scout tasks are fine now.", 409);
         if (busy.length) fail(`"${busy[0].title}" is already active. Finish or park it first: one build task at a time.`, 409);
         if (!merged.outcomeIds.length) fail("A build task needs outcomeIds: which agreed outcomes does it move?");
-        const locked = merged.outcomeIds.map((o) => this.outcome(run, o)).find((o) => !this.stageOpen(run, o.stage));
-        if (locked) fail(`"${locked.title}" is a ${locked.stage} outcome. Earlier outcomes must be proven first.`, 409);
+        const first = this.missing(run, merged.outcomeIds);
+        if (first) fail(`"${first.title}" must be proven first, or be part of the same task.`, 409);
       } else if (busy.length >= MAX_SCOUTS) fail(`At most ${MAX_SCOUTS} scouts at once.`, 409);
       const waiting = merged.dependsOn.map((d) => run.tasks.find((t) => t.id === d)).find((t) => t && t.status !== "done");
       if (waiting) fail(`Waiting on "${waiting.title}".`, 409);
@@ -805,12 +849,15 @@ export class Studio extends EventEmitter {
         const listed = known.split("\n").filter((l) => l.startsWith("worktree ")).map((l) => path.resolve(l.slice(9)).toLowerCase());
         if (!listed.includes(worktree.toLowerCase())) fail("worktree must be a Git worktree of this project.");
       }
+      const ids = claims.map((c) => this.outcome(run, c.outcomeId).id);
+      const stale = await this.staleAt(run, commit, ids);
+      const first = this.missing(run, ids, stale);
+      if (first)
+        fail(`Include evidence for "${first.title}" in this submission. It comes first${stale.has(first.id) ? ` and needs another look: ${stale.get(first.id)}` : " and is not proven yet"}.`, 409);
       const artifacts = new Map();
       const parsed = [];
       for (const claim of claims) {
         const outcome = this.outcome(run, claim.outcomeId);
-        if (!this.stageOpen(run, outcome.stage))
-          fail(`"${outcome.title}" is locked until every earlier outcome is proven.`, 409);
         const files = list(claim.artifacts);
         if (!files.length || files.length > 12) fail(`"${outcome.title}" needs one to twelve evidence files.`);
         const artifactIds = [];
@@ -828,8 +875,11 @@ export class Studio extends EventEmitter {
       const key = JSON.stringify([commit, parsed, run.checkCommand, run.attempts.length]);
       const repeat = run.submissions.find((s) => s.key === key && ["judged", "check_failed"].includes(s.status));
       if (repeat) fail("This is the same commit and evidence that was already judged. Change something first.", 409);
-      const base =
-        run.submissions.findLast((s) => s.commit && s.attempt === run.attempts.length)?.commit || null;
+      // Diff from the last work a critic judged, so a failed check never hides what it contained.
+      const judged = run.submissions.findLast((s) => s.commit && s.status === "judged")?.commit || run.baseCommit;
+      const base = commit && judged ? await checks.git(repo, ["merge-base", judged, commit]).catch(() => null) : null;
+      const files = base ? await checks.changedFiles(repo, base, commit) : null;
+      if (run.status !== "running" || !this.runs.has(run.id)) fail("The run changed while this was being submitted. Call studio_next.", 409);
       const sub = {
         id: `s${run.submissions.length + 1}`,
         at: now(),
@@ -837,19 +887,23 @@ export class Studio extends EventEmitter {
         key,
         commit,
         worktree,
-        base: input.base && repo ? await checks.resolveCommit(repo, input.base) : base,
+        base,
+        checkTouched: checks.touchedByCommand(files || [], run.checkCommand),
         claims: parsed,
         artifacts: [...artifacts.values()],
         summary,
         knownGaps,
         reused: [...artifacts.keys()].filter((a) =>
-          run.reviews.some((r) => r.findings.some((f) => f.met !== "yes" && f.artifactIds.includes(a))),
+          run.reviews.some((r) => {
+            const old = run.submissions.find((s) => s.id === r.submissionId);
+            return r.findings.some((f) => f.met !== "yes" && old.claims.find((c) => c.outcomeId === f.outcomeId).artifactIds.includes(a));
+          }),
         ),
         status: "checking",
         token: crypto.randomBytes(18).toString("base64url"),
       };
-      await this.markStale(run, sub);
-      for (const d of this.openDecisions(run)) if (d.kind === "ready") d.status = "replaced";
+      for (const [id, reason] of stale) Object.assign(this.outcome(run, id), { status: "recheck", staleReason: reason });
+      this.replaceDecisions(run, ["ready"]);
       run.submissions.push(sub);
       this.touch(run);
       this.event(run, "submitted", `Submitted ${short(commit)} as evidence for ${parsed.length} outcome${parsed.length > 1 ? "s" : ""}`, "builder", { submissionId: sub.id });
@@ -860,20 +914,19 @@ export class Studio extends EventEmitter {
   }
 
   /** Proof belongs to a commit. Newer code keeps it only if nothing in the outcome's scope changed. */
-  async markStale(run, sub) {
+  async staleAt(run, commit, claimed) {
+    const stale = new Map();
     for (const o of run.outcomes) {
-      if (o.status !== "proven" || o.proof.commit === sub.commit && sub.commit) continue;
-      if (sub.claims.some((c) => c.outcomeId === o.id)) {
-        o.status = "recheck";
-        o.staleReason = `Being checked again on ${short(sub.commit)}`;
+      if (o.status !== "proven" || (commit && o.proof.commit === commit)) continue;
+      if (claimed.includes(o.id)) {
+        stale.set(o.id, `Being checked again on ${short(commit)}`);
         continue;
       }
-      const files = sub.commit && o.proof.commit ? await checks.changedFiles(run.repoPath, o.proof.commit, sub.commit) : null;
+      const files = commit && o.proof.commit ? await checks.changedFiles(run.repoPath, o.proof.commit, commit) : null;
       const hit = files === null ? "the project" : o.scope.length ? files.find((f) => checks.inScope(f, o.scope)) : files[0];
-      if (!hit) continue;
-      o.status = "recheck";
-      o.staleReason = `${hit} changed after ${short(o.proof.commit)}`;
+      if (hit) stale.set(o.id, `${hit} changed after ${short(o.proof.commit)}`);
     }
+    return stale;
   }
 
   withdraw(run, sub, reason) {
@@ -894,7 +947,7 @@ export class Studio extends EventEmitter {
       include: this.config.checkInclude,
     });
     return this.exclusive(run.id, () => {
-      if (sub.status !== "checking") return;
+      if (sub.status !== "checking" || this.runs.get(run.id) !== run) return;
       sub.check = result;
       if (result.status === "failed" || result.status === "blocked") {
         sub.status = result.status === "failed" ? "check_failed" : "check_blocked";
@@ -904,7 +957,17 @@ export class Studio extends EventEmitter {
         sub.status = "review";
         sub.reviewStartedAt = now();
         if (result.status === "passed") this.event(run, "check_passed", `The agreed check passed on ${short(sub.commit)}`, "studio", { submissionId: sub.id });
-        if (run.team === "solo") this.askLeadToJudge(run, sub);
+        const byCheck =
+          result.status === "passed" && !sub.checkTouched.length && sub.claims.every((c) => this.outcome(run, c.outcomeId).judgedBy === "check");
+        if (byCheck)
+          this.settleReview(run, sub, {
+            by: "check",
+            model: "",
+            approach: "sound",
+            biggestProblem: "",
+            findings: sub.claims.map((c) => ({ ...c, met: "yes", observation: `"${run.checkCommand}" passed on this commit.` })),
+          });
+        else if (run.team === "solo") this.askLeadToJudge(run, sub);
         else if (run.status === "running") this.launchCritic(run, sub);
       }
       this.save(run);
@@ -955,7 +1018,11 @@ export class Studio extends EventEmitter {
     this.save(run);
     const claimed = sub.claims.map((c) => {
       const o = this.outcome(run, c.outcomeId);
-      return { outcomeId: o.id, title: o.title, check: o.check, falsifier: o.falsifier, artifactIds: c.artifactIds, ...(o.finding && { previousFinding: o.finding }) };
+      const earlier = run.reviews
+        .filter((r) => r.attempt === run.attempts.length)
+        .flatMap((r) => r.findings.filter((f) => f.outcomeId === o.id).map((f) => ({ met: f.met, observation: f.observation, ...(f.triedToBreak && { triedToBreak: f.triedToBreak }) })))
+        .slice(-3);
+      return { outcomeId: o.id, title: o.title, check: o.check, falsifier: o.falsifier, artifactIds: c.artifactIds, ...(earlier.length && { earlierVerdicts: earlier }) };
     });
     return {
       goal: run.goal,
@@ -974,7 +1041,9 @@ export class Studio extends EventEmitter {
         ...(sub.reused.includes(a.id) && { warning: "This exact file already failed to convince a critic." }),
       })),
       knownGaps: sub.knownGaps,
-      note: "The builder's own summary is withheld until you answer.",
+      ...(sub.checkTouched.length && { warning: `This change edits what the check runs, so a pass proves less: ${sub.checkTouched.slice(0, 5).join(", ")}` }),
+      openRisks: run.risks.filter((r) => r.status !== "resolved").map((r) => r.title),
+      note: "Studio ran the check itself. The builder made the evidence files, so confirm they match this commit. Their summary is withheld.",
     };
   }
 
@@ -984,13 +1053,16 @@ export class Studio extends EventEmitter {
       const sub = this.submissionByToken(run, input.token);
       if (run.status === "paused") fail("The run is paused. Stop here. A fresh critic starts when it resumes.", 409);
       if (!sub.openedAt) fail("Open the packet first with studio_packet.");
-      const threadId = threadIdOf(text(input.threadId, "threadId", { max: 300 }));
+      const given = threadIdOf(input.threadId);
+      if (given && sub.criticThreadId && given !== sub.criticThreadId) fail("Studio started a different thread as this submission's critic.", 403);
+      const threadId = sub.criticThreadId || given;
       const builder = this.builder(run);
-      if (run.members.some((m) => m.role !== "critic" && m.threadId === threadId))
+      if (run.members.some((m) => m.role !== "critic" && threadId && m.threadId === threadId))
         fail("The critic must be a different thread from the builder and scouts.", 403);
-      if (run.reviews.some((r) => r.threadId === threadId))
+      if (threadId && run.reviews.some((r) => r.threadId === threadId))
         fail("This thread already judged an earlier submission. Each one needs a fresh critic.", 403);
-      const model = text(input.model, "model", { max: 100 });
+      // What Studio asked T3 to start beats what the thread says about itself.
+      const model = sub.criticModel || text(input.model, "model", { max: 100 });
       const known = new Set(sub.artifacts.map((a) => a.id));
       const findings = list(input.findings).map((f) => {
         const met = oneOf(f.met, ["yes", "no", "unclear"], "met");
@@ -1008,8 +1080,9 @@ export class Studio extends EventEmitter {
       const wanted = sub.claims.map((c) => c.outcomeId).sort().join();
       if (findings.map((f) => f.outcomeId).sort().join() !== wanted) fail(`Give exactly one finding for each of: ${wanted}`);
       const approach = oneOf(input.approach, ["sound", "doubtful"], "approach");
-      const biggestProblem = text(input.biggestProblem, "biggestProblem", { min: 10, max: 700 });
-      const member = this.join(run, "critic", input);
+      const clean = approach === "sound" && findings.every((f) => f.met === "yes");
+      const biggestProblem = clean ? maybe(input.biggestProblem, "biggestProblem", 700) : text(input.biggestProblem, "biggestProblem", { min: 10, max: 700 });
+      const member = this.join(run, "critic", { threadId, link: input.link || sub.criticLink, model });
       member.leftAt = now();
       this.settleReview(run, sub, {
         by: "critic",
@@ -1019,7 +1092,7 @@ export class Studio extends EventEmitter {
         family: modelFamily(model),
         sameFamily: Boolean(builder?.model) && modelFamily(builder.model) === modelFamily(model),
         familyUnknown: !builder?.model,
-        startedByBuilder: Boolean(sub.startedByBuilder),
+        startedByBuilder: Boolean(sub.startedByBuilder) || !threadId,
         approach,
         biggestProblem,
         findings,
@@ -1063,7 +1136,7 @@ export class Studio extends EventEmitter {
         }
       } else {
         o.status = finding.met === "no" ? "failed" : "unproven";
-        o.finding = finding.observation;
+        o.finding = finding.met === "yes" ? "This held up, but an earlier outcome did not. Submit them together again." : finding.observation;
         delete o.proof;
       }
     }
@@ -1073,19 +1146,20 @@ export class Studio extends EventEmitter {
     const held = record.findings.filter((f) => this.outcome(run, f.outcomeId).status === "proven");
     const yes = held.length;
     const missed = record.findings.find((f) => !held.includes(f));
-    const who = record.by === "lead" ? "You" : "The critic";
+    const who = { lead: "You", check: "The agreed check", critic: "The critic" }[record.by];
     const name = (f) => this.outcome(run, f.outcomeId).title;
     this.event(
       run,
       "judged",
       missed
-        ? `${who} did not confirm "${name(missed)}". ${missed.observation}${yes ? ` Confirmed: ${yes} of ${record.findings.length}.` : ""}`
+        ? `${who} did not confirm "${name(missed)}". ${this.outcome(run, missed.outcomeId).finding}${yes ? ` Confirmed: ${yes} of ${record.findings.length}.` : ""}`
         : yes === 1 ? `${who} confirmed "${name(held[0])}"` : `${who} confirmed all ${yes} submitted outcomes`,
       record.by,
       { reviewId: record.id },
     );
-    attempt.dry = fresh.length || yes === record.findings.length ? 0 : attempt.dry + 1;
-    if (run.outcomes.every((o) => o.status === "proven")) return this.markReady(run);
+    if (fresh.length) attempt.dry = 0;
+    else if (missed) attempt.dry += 1;
+    if (run.outcomes.every((o) => o.status === "proven")) return this.markReady(run, record);
     if (record.approach === "doubtful" || attempt.dry >= NO_PROGRESS)
       this.decide(run, {
         kind: "approach",
@@ -1112,12 +1186,19 @@ export class Studio extends EventEmitter {
     this.wakeBuilder(run, `the verdict is in: ${yes} of ${record.findings.length} confirmed.`);
   }
 
-  markReady(run) {
-    for (const d of this.openDecisions(run)) if (["ready", "approach", "limit"].includes(d.kind)) d.status = "replaced";
+  markReady(run, review) {
+    this.replaceDecisions(run, ["ready", "approach", "limit"]);
+    const gaps = this.current(run)?.knownGaps;
+    const risks = run.risks.filter((r) => r.status !== "resolved");
+    const detail = [
+      review?.approach === "doubtful" && `The critic confirmed every outcome but doubts the approach: ${review.biggestProblem}`,
+      gaps && `Known gaps: ${gaps}`,
+      risks.length && `Open risks: ${risks.map((r) => r.title).join("; ")}`,
+    ].filter(Boolean).join("\n");
     this.decide(run, {
       kind: "ready",
       title: "Do you accept this result?",
-      detail: this.current(run)?.knownGaps ? `Known gaps: ${this.current(run).knownGaps}` : "",
+      detail,
       submissionId: this.current(run)?.id,
       options: [
         { id: "accept", label: "Accept the result", effect: "Finishes the run and lets the builder deliver." },
@@ -1408,12 +1489,16 @@ export class Studio extends EventEmitter {
             item.state = "claimed";
             item.claimUntil = new Date(Date.now() + LEASE).toISOString();
             try {
-              this.confirm(run, item, { ok: true, result: await this.call(item.tool, item.args, this.env) });
+              const result = await this.call(item.tool, item.args, this.env);
+              if (this.runs.get(run.id) !== run) continue;
+              this.confirm(run, item, { ok: true, result });
             } catch (error) {
               // Bridge credentials expire with the turn that started this process.
-              this.bridgeBroken = error.message;
-              item.state = "pending";
-              notify ||= Boolean(this.env.STUDIO_WEBHOOK_URL);
+              if (/auth|401|403|expired|credential|token|not available|ECONN|ENOENT|exited/i.test(error.message)) {
+                this.bridgeBroken = error.message;
+                item.state = "pending";
+                this.dispatchAgain = true;
+              } else this.confirm(run, item, { ok: false, error: error.message });
             }
             this.save(run);
           } else if (route === "webhook" && age(item.notifiedAt) > LEASE) {
@@ -1451,6 +1536,11 @@ export class Studio extends EventEmitter {
 
   confirm(run, item, { ok, result = {}, error = "" }) {
     if (["done", "cancelled"].includes(item.state)) return;
+    if (!ok && item.kind === "interrupt") {
+      // Usually the thread had already stopped.
+      Object.assign(item, { state: "done", error: String(error).slice(0, 300) });
+      return;
+    }
     if (!ok) {
       item.error = String(error || "Unknown error").slice(0, 300);
       item.tries += 1;
@@ -1472,7 +1562,19 @@ export class Studio extends EventEmitter {
       this.event(run, "explore", "An idea thread is open", "studio", { link: url });
   }
 
-  claimOutbox({ by = "dispatcher" } = {}) {
+  /** The outbox carries the critic's token, so only the dispatcher may open it. */
+  dispatcherKey() {
+    const file = path.join(this.runsDir, ".dispatcher-key");
+    if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(18).toString("base64url"));
+    return fs.readFileSync(file, "utf8").trim();
+  }
+
+  needDispatcher(key) {
+    if (key !== this.dispatcherKey()) fail("Only the T3 dispatcher uses the outbox. Builders and critics never need it.", 403);
+  }
+
+  claimOutbox({ key, by = "dispatcher" } = {}) {
+    this.needDispatcher(key);
     const items = [];
     for (const run of this.runs.values()) {
       if (run.legacy) continue;
@@ -1496,7 +1598,9 @@ export class Studio extends EventEmitter {
   ackOutbox(id, input) {
     const run = this.get(id);
     const item = run.outbox?.find((i) => i.id === input.itemId) || fail(`No outbox item called ${input.itemId}`, 404);
-    if (!item.claimedBy && item.kind === "launch_critic" && input.ok) {
+    const offered = item.kind === "launch_critic" && ["pending", "failed"].includes(item.state) && this.offerToBuilder(item);
+    if (input.key || !offered) this.needDispatcher(input.key);
+    else if (input.ok) {
       // The builder started it, so the token passed through their hands. Say so on the proof.
       const sub = run.submissions.find((s) => s.id === item.submissionId);
       if (sub) sub.startedByBuilder = true;
@@ -1574,7 +1678,7 @@ export class Studio extends EventEmitter {
     if (!this.sleep.armed || (this.sleep.checkedAt && age(this.sleep.checkedAt) < MINUTE)) return;
     this.sleep.checkedAt = now();
     const busy = [...this.runs.values()].filter(
-      (r) => !r.legacy && !r.settled && r.status === "running" && (!this.blocking(r) || ["checking", "review"].includes(this.current(r)?.status)),
+      (r) => !r.legacy && !r.settled && ["running", "agreeing"].includes(r.status) && (!this.blocking(r) || ["checking", "review"].includes(this.current(r)?.status)),
     );
     let note = busy.length ? `Waiting for ${busy[0].title}` : "";
     if (!note && this.route() === "bridge") {
