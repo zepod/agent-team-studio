@@ -18,11 +18,11 @@ export function headline(studio, run) {
   const say = (tone, title, detail = "") => ({ tone, title, detail });
   if (run.legacy) return say("quiet", "Record from an older Studio", "Read only. The team marked its own work in this version, so nothing here counts as independent proof.");
   const proven = run.outcomes.filter((o) => o.status === "proven").length;
-  const count = run.outcomes.length ? `${proven} of ${run.outcomes.length} outcomes proven` : "";
+  const count = run.agreedAt ? `${proven} of ${run.outcomes.length} outcomes proven` : "";
   if (run.status === "done") return say("good", "Finished", `You accepted ${short(run.acceptedCommit) || "the result"}. ${count}.`);
   if (run.status === "paused") return say("wait", "Paused", `${run.pausedReason}. ${count}`);
   const open = studio.openDecisions(run).filter((d) => d.blocking);
-  if (open.length) return say("you", open[0].kind === "ready" ? "Ready for you" : "Waiting for your decision", count);
+  if (open.length) return say("you", open[0].kind === "ready" ? "Ready for you" : "Waiting for your decision", run.agreedAt ? count : "Nothing is built until you agree.");
   const stuck = run.outbox.find((i) => i.state === "failed");
   if (stuck) return say("bad", "Studio could not reach T3 Code", stuck.error);
   const builder = studio.builder(run);

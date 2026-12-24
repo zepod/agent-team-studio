@@ -112,7 +112,12 @@ export class Studio extends EventEmitter {
 
   save(run) {
     run.updatedAt = now();
-    run.version = (run.version || 0) + 1;
+    this.store(run);
+    this.emit("run", { id: run.id });
+    for (const done of [...this.waiters]) done(run.id);
+  }
+
+  store(run) {
     fs.mkdirSync(this.dir(run), { recursive: true });
     const file = path.join(this.dir(run), "run.json");
     const temp = `${file}.${process.pid}.tmp`;
@@ -127,8 +132,6 @@ export class Studio extends EventEmitter {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
       }
     }
-    this.emit("run", { id: run.id, version: run.version });
-    for (const done of [...this.waiters]) done(run.id);
   }
 
   /** Serialises changes that wait on Git or the disk, per run. */
@@ -1066,11 +1069,17 @@ export class Studio extends EventEmitter {
     for (const t of run.tasks)
       if (t.kind === "build" && t.status === "active" && t.outcomeIds.every((x) => this.outcome(run, x).status === "proven"))
         Object.assign(t, { status: "done", updatedAt: now() });
-    const yes = record.findings.filter((f) => this.outcome(run, f.outcomeId).status === "proven").length;
+    const held = record.findings.filter((f) => this.outcome(run, f.outcomeId).status === "proven");
+    const yes = held.length;
+    const missed = record.findings.find((f) => !held.includes(f));
+    const who = record.by === "lead" ? "You" : "The critic";
+    const name = (f) => this.outcome(run, f.outcomeId).title;
     this.event(
       run,
       "judged",
-      yes === record.findings.length ? `${record.by === "lead" ? "You" : "Critic"} confirmed ${yes} of ${yes}` : `${record.by === "lead" ? "You" : "Critic"} confirmed ${yes} of ${record.findings.length}: ${record.biggestProblem || record.findings.find((f) => f.met !== "yes").observation}`,
+      missed
+        ? `${who} did not confirm "${name(missed)}". ${missed.observation}${yes ? ` Confirmed: ${yes} of ${record.findings.length}.` : ""}`
+        : yes === 1 ? `${who} confirmed "${name(held[0])}"` : `${who} confirmed all ${yes} submitted outcomes`,
       record.by,
       { reviewId: record.id },
     );
@@ -1106,7 +1115,7 @@ export class Studio extends EventEmitter {
     for (const d of this.openDecisions(run)) if (["ready", "approach", "limit"].includes(d.kind)) d.status = "replaced";
     this.decide(run, {
       kind: "ready",
-      title: "Ready for you",
+      title: "Do you accept this result?",
       detail: this.current(run)?.knownGaps ? `Known gaps: ${this.current(run).knownGaps}` : "",
       submissionId: this.current(run)?.id,
       options: [
@@ -1141,8 +1150,8 @@ export class Studio extends EventEmitter {
       if (run.risks.filter((r) => r.status !== "resolved").length >= 8) fail("Eight risks are open. Resolve or merge some first.");
       item = { id: `k${run.risks.length + 1}`, at: now() };
       run.risks.push(item);
-      this.event(run, "risk", change.title, "builder");
-    } else if (item.status !== status && status === "resolved") this.event(run, "risk_resolved", item.title, "builder");
+      this.event(run, "risk", `New risk: ${change.title}`, "builder");
+    } else if (item.status !== status && status === "resolved") this.event(run, "risk_resolved", `Resolved: ${item.title}`, "builder");
     Object.assign(item, change);
     this.touch(run);
     this.save(run);
@@ -1325,7 +1334,7 @@ export class Studio extends EventEmitter {
     const at = Date.parse(input.at);
     if (at && at <= Date.now() && at > (Date.parse(run.seenAt) || 0)) {
       run.seenAt = new Date(at).toISOString();
-      this.save(run);
+      this.store(run);
     }
     return { ok: true };
   }
