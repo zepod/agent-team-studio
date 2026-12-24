@@ -25,6 +25,9 @@ Then tell an agent: *"Use Agent Team Studio for this."* It calls `studio_start` 
 | Critic | `studio_packet`, `studio_verdict` |
 | Anyone | `studio_status` |
 | Dispatcher | `studio_outbox` |
+| Draft thread | `studio_draft` |
+
+**Draft in T3 Code**, next to the message box, decision notes, a new goal, an idea to explore and a fresh start, opens a T3 thread that already knows what you are writing and asks what you want to say. When you agree the text there, the thread calls `studio_draft`. That only fills the field in Studio. You still send it with your own click.
 
 `studio_next` returns one instruction and only the state that matters for it. Nobody needs to poll: Studio wakes the builder when the check fails, a verdict lands or you say something.
 

@@ -26,5 +26,16 @@ Idea: ${idea}
 
 Give the lead the strongest version of the idea, what it would cost, what would show it is wrong, and a recommendation. Keep it short, then discuss.`;
 
+/** The lead works out a text in T3 Code. The thread can only put it into Studio's field. */
+export const draftPrompt = (draft, what, context) => `The lead is writing ${what} in Agent Team Studio and wants to work it out with you here first. When it is ready, it goes back into that field in Studio, and the lead sends it from there.
+${context ? `\n${context}\n` : ""}
+${draft.seed ? `What they have typed so far:\n"""\n${draft.seed}\n"""` : "They have not typed anything yet."}
+
+Help them get it right: ask what they mean, point out gaps and suggest wording. You may read the project to check facts. Do not edit files, start agents or change anything else in Studio.
+
+When they say it is ready, call studio_draft({ draftId: "${draft.id}", token: "${draft.token}", text: "<the final text>"${draft.field === "goal" ? ', title: "<a short name>"' : ""} }). That only fills the field in Studio. Then tell them in one line that it is waiting there. They can ask for changes and you can call studio_draft again.
+
+Reply now with one short line that asks what they want to say.`;
+
 export const wake = (run, reason, threadId) =>
   `Agent Team Studio, "${run.title}": ${reason}\n\nCall studio_next({ runId: "${run.id}", threadId: "${threadId}" }) and continue from what it returns.`;

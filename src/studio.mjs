@@ -6,7 +6,7 @@ import * as checks from "./checks.mjs";
 import { callT3, hasBridge } from "./bridge.mjs";
 import { readJson } from "./config.mjs";
 import { legacyRun } from "./legacy.mjs";
-import { builderPrompt, criticPrompt, explorePrompt, wake } from "./prompts.mjs";
+import { builderPrompt, criticPrompt, draftPrompt, explorePrompt, wake } from "./prompts.mjs";
 
 export const STAGES = ["core", "reliability", "polish"];
 const MINUTE = 60_000;
@@ -21,6 +21,15 @@ const FINISHED = "This run is finished. The lead can start a different approach 
 /** Errors that mean T3 itself is out of reach, not that one call was refused. */
 const BRIDGE_DOWN = /unauthori[sz]ed|\b40[13]\b|expired|credential|bridge is not available|not recognized|ECONN|ENOENT|fetch failed/i;
 const RELAYABLE = new Set(["brief", "question"]);
+/** Drafts live outside any run, so a new goal can have one too. Run IDs always end in "-hex". */
+export const DRAFTS = "drafts";
+const DRAFT_FIELDS = {
+  tell: { label: "Message to the builder", max: 3000, run: true },
+  note: { label: "Note on a decision", max: 2000, run: true },
+  explore: { label: "Idea to explore", max: 3000, run: true },
+  fresh: { label: "Why to start a different approach", max: 500, run: true },
+  goal: { label: "New goal", max: 4000, run: false },
+};
 
 export class StudioError extends Error {
   constructor(message, status = 400) {
@@ -91,6 +100,7 @@ export class Studio extends EventEmitter {
     this.sleep = { armed: false, note: "" };
     this.problems = [];
     fs.mkdirSync(runsDir, { recursive: true });
+    this.desk = this.loadDesk();
     this.load();
     this.recover();
     if (timers) {
@@ -137,8 +147,9 @@ export class Studio extends EventEmitter {
   }
 
   store(run) {
-    fs.mkdirSync(this.dir(run), { recursive: true });
-    const file = path.join(this.dir(run), "run.json");
+    const desk = run === this.desk;
+    if (!desk) fs.mkdirSync(this.dir(run), { recursive: true });
+    const file = desk ? this.deskFile() : path.join(this.dir(run), "run.json");
     const temp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(run, null, 1));
     for (let attempt = 0; ; attempt++) {
@@ -156,8 +167,8 @@ export class Studio extends EventEmitter {
   /** A call that fails leaves no trace: the run goes back to what was last saved. */
   guard(id, work) {
     const undo = (error) => {
-      const run = this.runs.get(id);
-      const file = run && !run.legacy && path.join(this.dir(run), "run.json");
+      const run = this.holder(id);
+      const file = run === this.desk ? this.deskFile() : run && !run.legacy && path.join(this.dir(run), "run.json");
       if (file && fs.existsSync(file)) mend(run, readJson(file));
       throw error;
     };
@@ -184,6 +195,11 @@ export class Studio extends EventEmitter {
       const sub = this.current(run);
       if (sub?.status === "checking") setImmediate(() => this.runCheck(run, sub));
     }
+  }
+
+  /** Whatever owns an outbox: a run, or the draft desk. */
+  holder(id) {
+    return id === DRAFTS ? this.desk : this.runs.get(id);
   }
 
   get(id) {
@@ -1400,6 +1416,120 @@ export class Studio extends EventEmitter {
     return { ok: true };
   }
 
+  // Drafts: the lead works out a text in a T3 thread, which can only put it back into Studio's field.
+
+  deskFile() {
+    return path.join(this.runsDir, ".drafts.json");
+  }
+
+  loadDesk() {
+    const desk = { id: DRAFTS, drafts: [], outbox: [] };
+    try {
+      if (fs.existsSync(this.deskFile())) Object.assign(desk, readJson(this.deskFile()), { id: DRAFTS });
+    } catch (error) {
+      this.problems.push(`Drafts could not be read: ${error.message}`);
+    }
+    return desk;
+  }
+
+  draft(input, actor) {
+    this.needHuman(actor);
+    const field = oneOf(input.field, Object.keys(DRAFT_FIELDS), "field");
+    const kind = DRAFT_FIELDS[field];
+    const run = kind.run ? this.live(input.runId) : null;
+    const decision = field === "note" ? run.decisions.find((d) => d.id === input.decisionId && d.status === "open") || fail("That decision is no longer open.", 409) : null;
+    if (this.route() === "none") fail("Studio cannot open T3 threads right now. Connect it to T3 Code first (docs/integrations.md).", 409);
+    const draft = {
+      id: uid("t"),
+      token: crypto.randomBytes(12).toString("base64url"),
+      at: now(),
+      field,
+      label: decision ? `Note on "${decision.title}"` : kind.label,
+      runId: run?.id || "",
+      decisionId: decision?.id || "",
+      seed: maybe(input.seed, "seed", kind.max),
+      status: "opening",
+      text: "",
+      title: "",
+      threadId: "",
+      link: "",
+    };
+    const desk = this.desk;
+    // One draft per field: a newer thread replaces the older one, which can no longer fill it.
+    for (const d of desk.drafts)
+      if (["opening", "open", "filled"].includes(d.status) && d.field === field && d.runId === draft.runId && d.decisionId === draft.decisionId) d.status = "replaced";
+    desk.drafts = desk.drafts.filter((d) => ["opening", "open", "filled"].includes(d.status) || age(d.at) < 7 * 24 * 60 * MINUTE).slice(-40);
+    desk.drafts.push(draft);
+    const what = {
+      tell: "a message to the builder, sent through the run's main thread. It reaches the builder between steps",
+      note: `a note to go with their answer to the decision "${decision?.title}". They pick the option themselves in Studio`,
+      explore: "an idea to explore in a separate read-only thread. The builder keeps working meanwhile",
+      fresh: "the reason for abandoning the current approach and starting a different one. Every outcome must then be proven again",
+      goal: "the goal for a new Studio run: what should be true at the end, described as a result rather than steps, plus a short name",
+    }[field];
+    const lines = [];
+    if (run) {
+      lines.push(`Run "${run.title}" (${run.status}). Its goal: ${run.goal}`);
+      if (run.outcomes.length) lines.push(`Agreed outcomes:\n${run.outcomes.map((o) => `- ${o.title} (${o.status})`).join("\n")}`);
+    }
+    if (decision) {
+      if (decision.detail) lines.push(`The decision: ${decision.detail}`);
+      lines.push(`Its options:\n${decision.options.map((o) => `- ${o.label}: ${o.effect}${o.needsText ? " (needs the note)" : ""}`).join("\n")}`);
+    }
+    if (field === "goal") lines.push(`Project folder: ${this.config.repoPath}`);
+    this.push(desk, "draft", "t3_thread_launch", {
+      title: `Draft · ${draft.label}${run ? ` · ${run.title}` : ""}`.slice(0, 100),
+      message: draftPrompt(draft, what, lines.join("\n\n")),
+      ...this.place(null, this.config.builder),
+    }, { draftId: draft.id });
+    this.save(desk);
+    this.dispatch();
+    return { draftId: draft.id };
+  }
+
+  /** Called from the draft's T3 thread. It fills the field and decides nothing. */
+  fillDraft(input) {
+    const draft = this.desk.drafts.find((d) => d.id === input.draftId) || fail(`No draft called ${input.draftId}`, 404);
+    if (!input.token || input.token !== draft.token) fail("That token does not belong to this draft.", 403);
+    if (draft.status === "replaced") fail("The lead started a newer draft for this field, so this one can no longer fill it.", 409);
+    if (draft.status === "closed") fail("The lead closed this draft in Studio.", 409);
+    const kind = DRAFT_FIELDS[draft.field];
+    const filled = text(input.text, "text", { min: draft.field === "goal" ? 15 : 1, max: kind.max });
+    const title = draft.field === "goal" ? maybe(input.title, "title", 100) : "";
+    Object.assign(draft, { text: filled, title, status: "filled", filledAt: now() });
+    this.save(this.desk);
+    return { ok: true, next: "It is in the field in Studio now. Tell the lead in one line that it is waiting there and that they send it from Studio. Stop." };
+  }
+
+  closeDraft({ draftId }, actor) {
+    this.needHuman(actor);
+    const draft = this.desk.drafts.find((d) => d.id === draftId) || fail(`No draft called ${draftId}`, 404);
+    draft.status = "closed";
+    for (const item of this.desk.outbox) if (item.draftId === draftId && ["pending", "held", "failed"].includes(item.state)) item.state = "cancelled";
+    this.save(this.desk);
+    return { ok: true };
+  }
+
+  retryDraft({ draftId }, actor) {
+    this.needHuman(actor);
+    const item = this.desk.outbox.find((i) => i.draftId === draftId && i.state === "failed") || fail("Nothing to retry.", 404);
+    Object.assign(item, { state: "pending", tries: 0, notBefore: now(), error: "" });
+    delete item.notifiedAt;
+    this.save(this.desk);
+    this.dispatch();
+    return { ok: true };
+  }
+
+  /** What the dashboard shows. Tokens and thread instructions stay here. */
+  drafts() {
+    return this.desk.drafts
+      .filter((d) => ["opening", "open", "filled"].includes(d.status))
+      .map(({ token, ...d }) => {
+        const item = this.desk.outbox.findLast((i) => i.draftId === d.id);
+        return { ...d, error: item?.state === "failed" ? item.error : "" };
+      });
+  }
+
   // Pausing and closing
 
   doPause(run, reason, by) {
@@ -1634,7 +1764,7 @@ export class Studio extends EventEmitter {
     this.dispatching = true;
     try {
       let notify = false;
-      for (const run of [...this.runs.values()].filter((r) => !r.legacy)) {
+      for (const run of [...[...this.runs.values()].filter((r) => !r.legacy), this.desk]) {
         for (const item of run.outbox) {
           if (!this.due(run, item)) continue;
           const route = this.route();
@@ -1646,10 +1776,10 @@ export class Studio extends EventEmitter {
             try {
               const result = await this.call(item.tool, item.args, this.env);
               this.bridgeBroken = "";
-              if (this.runs.get(run.id) !== run) continue;
+              if (this.holder(run.id) !== run) continue;
               this.confirm(run, item, { ok: true, result });
             } catch (error) {
-              if (this.runs.get(run.id) !== run) continue;
+              if (this.holder(run.id) !== run) continue;
               // Bridge credentials expire with the turn that started this process.
               if (BRIDGE_DOWN.test(error.message)) {
                 this.bridgeBroken = error.message;
@@ -1728,6 +1858,10 @@ export class Studio extends EventEmitter {
       });
     if (item.kind === "explore")
       this.event(run, "explore", "An idea thread is open", "studio", { link: url });
+    if (item.kind === "draft") {
+      const draft = this.desk.drafts.find((d) => d.id === item.draftId);
+      if (draft) Object.assign(draft, { threadId, link: url, status: draft.status === "opening" ? "open" : draft.status });
+    }
   }
 
   /** The outbox carries the critic's token, so only the dispatcher may open it. */
@@ -1744,7 +1878,7 @@ export class Studio extends EventEmitter {
   claimOutbox({ key, by = "dispatcher" } = {}) {
     this.needDispatcher(key);
     const items = [];
-    for (const run of this.runs.values()) {
+    for (const run of [...this.runs.values(), this.desk]) {
       if (run.legacy) continue;
       this.guard(run.id, () => {
         const mine = [];
@@ -1767,7 +1901,7 @@ export class Studio extends EventEmitter {
   }
 
   ackOutbox(id, input) {
-    const run = this.get(id);
+    const run = id === DRAFTS ? this.desk : this.get(id);
     const item = run.outbox?.find((i) => i.id === input.itemId) || fail(`No outbox item called ${input.itemId}`, 404);
     const offered = item.kind === "launch_critic" && ["pending", "failed"].includes(item.state) && this.offerToBuilder(item);
     if (input.key || !offered) this.needDispatcher(input.key);

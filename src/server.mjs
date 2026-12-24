@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ENV_FILE, ROOT, VERSION, loadConfig, loadEnv, loadRecipes } from "./config.mjs";
-import { Studio, StudioError } from "./studio.mjs";
+import { DRAFTS, Studio, StudioError } from "./studio.mjs";
 import { TunnelManager, ensureAccessToken } from "./tunnel.mjs";
 import { brief, detail, summary } from "./views.mjs";
 
@@ -333,6 +333,11 @@ export function createServer({
         });
       if (route === "POST /api/runs") return sendJson(res, 201, studio.start(body, actor));
       if (route === "POST /api/outbox/claim") return sendJson(res, 200, studio.claimOutbox(body));
+      if (route === "GET /api/drafts") return sendJson(res, 200, { drafts: studio.drafts() });
+      if (route === "POST /api/drafts") return sendJson(res, 201, studio.guard(DRAFTS, () => studio.draft(body, actor)));
+      if (route === "POST /api/drafts/fill") return sendJson(res, 200, studio.guard(DRAFTS, () => studio.fillDraft(body)));
+      if (route === "POST /api/drafts/close") return sendJson(res, 200, studio.guard(DRAFTS, () => studio.closeDraft(body, actor)));
+      if (route === "POST /api/drafts/retry") return sendJson(res, 200, studio.guard(DRAFTS, () => studio.retryDraft(body, actor)));
       if (route === "POST /api/sleep") return sendJson(res, 200, studio.setSleep(body, actor));
       if (route === "POST /api/remote") {
         if (!local || actor !== "human") throw new StudioError("Change remote access on the PC that runs Studio.", 403);
@@ -347,8 +352,8 @@ export function createServer({
       const match = url.pathname.match(/^\/api\/runs\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
       if (match) {
         const [, id, action, file] = match.map((part) => part && decodeURIComponent(part));
-        const run = studio.get(id);
         if (req.method === "GET") {
+          const run = studio.get(id);
           if (!action) return sendJson(res, 200, detail(studio, run));
           if (action === "brief") return sendJson(res, 200, brief(studio, run));
           if (action === "evidence" && file) return sendEvidence(res, run, file);

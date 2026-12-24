@@ -93,6 +93,9 @@ export const TOOLS = [
     runId, id: str("Omit to add"), title: str(), plan: str(), status: pick("open", "watching", "resolved"), resolution: str(),
   }, ["runId"]),
   tool("studio_pause", "Stop the team. Only the lead can resume.", { runId, reason: str() }, ["runId", "reason"]),
+  tool("studio_draft", "Draft thread only: put the text the lead agreed into its Studio field. Decides nothing.", {
+    draftId: str(), token: str(), text: str(), title: str(),
+  }, ["draftId", "token", "text"]),
   tool("studio_outbox", "Only for the T3 dispatcher, or when studio_next tells you to confirm a critic launch.", {
     action: pick("claim", "done", "failed"), key: str("Dispatcher key"), runId, itemId: str(), threadId: str("New thread's ID"), link: str(), error: str(),
   }, ["action"]),
@@ -153,6 +156,8 @@ export async function callTool(name, args = {}) {
           .filter((r) => !r.legacy && !r.settled)
           .map((r) => ({ runId: r.id, title: r.title, status: r.status, now: r.headline.title, proven: `${r.proven}/${r.outcomes}` })),
       };
+    case "studio_draft":
+      return request("POST", "/api/drafts/fill", args);
     case "studio_relay":
       return request("POST", pathOf(args, "answer"), body);
     case "studio_outbox":

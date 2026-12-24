@@ -2,7 +2,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const LAST_RUN = "studio.run";
-const state = { config: null, runs: [], run: null, id: decodeURIComponent(location.hash.slice(1)) || localStorage.getItem(LAST_RUN), since: {}, showOld: false, allNews: false };
+const state = { config: null, runs: [], run: null, id: decodeURIComponent(location.hash.slice(1)) || localStorage.getItem(LAST_RUN), since: {}, showOld: false, allNews: false, drafts: [] };
 const drafts = new Map();
 
 const ICONS = {
@@ -92,6 +92,64 @@ function evidence(artifacts) {
     (files.length
       ? `<ul class="files">${files.map((a) => `<li><a href="${evidenceUrl(a.file)}" target="_blank" rel="noopener">${esc(a.name)}</a>${a.caption ? ` <span class="muted">${esc(a.caption)}</span>` : ""}</li>`).join("")}</ul>`
       : "")
+  );
+}
+
+// Drafts: a text worked out in a T3 thread comes back into its field here. Sending stays a click.
+
+const DIALOGS = { goal: ["New goal", "goal"], explore: ["Explore an idea", "text"], fresh: ["Start a different approach", "reason"] };
+
+/** The local draft key of the field a draft fills, matching what the field itself uses. */
+function fieldKey(d, name) {
+  if (d.field === "tell") return `tell-${d.runId}`;
+  if (d.field === "note") return `note-${d.decisionId}`;
+  const [title, field] = DIALOGS[d.field];
+  return `dialog-${d.runId}-${title}-${name || field}`;
+}
+
+const draftButton = (field, decisionId = "") =>
+  `<button type="button" class="quiet draft-in-t3" data-do="draft" data-field="${field}" data-id="${esc(decisionId)}" data-key="draft-${field}-${esc(decisionId)}">Draft in T3 Code</button>`;
+
+const draftFor = (field, decisionId = "") =>
+  state.drafts.filter((d) => d.field === field && d.runId === (field === "goal" ? "" : state.id) && d.decisionId === decisionId);
+
+/** Once the field's text has been sent, its draft has done its job. */
+function finishDraft(field, decisionId = "") {
+  for (const d of draftFor(field, decisionId)) api("drafts/close", { draftId: d.id }).catch(() => {});
+}
+
+const taken = new Set();
+function takeDrafts() {
+  for (const d of state.drafts) {
+    const mark = `${d.id}@${d.filledAt}`;
+    if (d.status !== "filled" || taken.has(mark)) continue;
+    taken.add(mark);
+    const fill = [[fieldKey(d), d.text], ...(d.field === "goal" && d.title ? [[fieldKey(d, "title"), d.title]] : [])];
+    for (const [key, value] of fill) {
+      drafts.set(key, value);
+      const shown = document.querySelector(`[data-draft="${CSS.escape(key)}"]`);
+      if (shown) shown.value = value;
+    }
+  }
+}
+
+function renderDrafts() {
+  const mine = state.drafts.filter((d) => !d.runId || d.runId === state.id);
+  const close = (d) => `<button class="quiet" data-do="draft-close" data-id="${esc(d.id)}" data-key="draft-close-${esc(d.id)}">Close</button>`;
+  patch(
+    $("#drafts"),
+    mine
+      .map((d) => {
+        const thread = threadLink(d.link, "Open the thread");
+        const form = DIALOGS[d.field] ? `<button class="quiet" data-do="draft-form" data-field="${d.field}" data-key="draft-form-${esc(d.id)}">Open the form</button>` : "";
+        const [line, actions] =
+          d.error ? [`Studio could not open the T3 thread: ${esc(d.error)}`, `<button class="quiet" data-do="draft-retry" data-id="${esc(d.id)}" data-key="draft-retry-${esc(d.id)}">Try again</button>`]
+          : d.status === "opening" ? ["Opening a thread in T3 Code. It asks what you want to say.", ""]
+          : d.status === "open" ? ["Being worked out in T3 Code.", thread]
+          : [`Ready ${ago(d.filledAt)} and in the field. Read it, then send it from here.`, `${thread}${form}`];
+        return `<div class="draft-row ${d.status}"><p><b>${esc(d.label)}.</b> ${line}</p>${d.status === "filled" ? `<p class="prose muted">${esc(clip(d.text, 220))}</p>` : ""}<div class="row">${actions}${close(d)}</div></div>`;
+      })
+      .join(""),
   );
 }
 
@@ -216,6 +274,7 @@ function renderDecisions() {
             .map((o) => `<button data-do="answer" data-id="${esc(d.id)}" data-choice="${esc(o.id)}" data-needs="${o.needsText ? 1 : ""}" data-key="${esc(d.id + o.id)}" class="${o.id === d.recommended ? "recommended" : ""}"><span>${esc(o.label)}${o.id === d.recommended ? ' <em>Recommended</em>' : ""}</span><small>${esc(o.effect)}</small></button>`)
             .join("")}</div>
           <label class="note-field">Add a note<textarea rows="2" data-draft="note-${esc(d.id)}" data-key="note-${esc(d.id)}" placeholder="${d.options.some((o) => o.needsText) ? "Needed if you want changes" : "Optional"}"></textarea></label>
+          ${draftButton("note", d.id)}
           ${d.blocking ? "" : '<p class="muted">The team keeps working while this waits.</p>'}</article>`;
       })
       .join("") +
@@ -374,7 +433,7 @@ function renderTalk() {
   patch(
     $("#talk"),
     `<div class="heading"><h2>Main thread</h2>${threadLink(builder?.link, "Open in T3")}</div>
-     ${live ? `<form data-do="tell"><label><span class="sr">Tell the team</span><textarea rows="3" data-draft="tell-${esc(run.id)}" data-key="tell" placeholder="Tell the team something" required></textarea></label><div class="row"><button class="primary" data-key="send">Send</button><small class="muted">Reaches the builder between steps</small></div></form>` : ""}
+     ${live ? `<form data-do="tell"><label><span class="sr">Tell the team</span><textarea rows="3" data-draft="tell-${esc(run.id)}" data-key="tell" placeholder="Tell the team something" required></textarea></label><div class="row"><button class="primary" data-key="send">Send</button><small class="muted">Reaches the builder between steps</small><span class="grow"></span>${draftButton("tell")}</div></form>` : ""}
      <ol class="feed">${items
        .slice(0, 60)
        .map((m) =>
@@ -391,6 +450,7 @@ function render() {
   renderTop();
   renderGoals();
   renderStatus();
+  renderDrafts();
   renderDecisions();
   renderDigest();
   renderOutcomes();
@@ -405,7 +465,7 @@ function render() {
 let ticket = 0;
 async function load(id = state.id) {
   const mine = ++ticket;
-  const [config, { runs }] = await Promise.all([api("config"), api("runs")]);
+  const [config, { runs }, { drafts: shared }] = await Promise.all([api("config"), api("runs"), api("drafts")]);
   const target = runs.find((r) => r.id === id) || runs.find((r) => r.needsYou) || runs.find((r) => !r.settled);
   const run = target ? await api(`runs/${encodeURIComponent(target.id)}`) : null;
   if (mine !== ticket) return;
@@ -415,7 +475,8 @@ async function load(id = state.id) {
     window.scrollTo(0, 0);
     $("#main").scrollTop = 0;
   }
-  Object.assign(state, { config, runs, run, id: run?.id || null });
+  Object.assign(state, { config, runs, run, id: run?.id || null, drafts: shared });
+  takeDrafts();
   if (run) {
     localStorage.setItem(LAST_RUN, run.id);
     if (location.hash.slice(1) !== encodeURIComponent(run.id)) history.replaceState(null, "", `#${encodeURIComponent(run.id)}`);
@@ -464,6 +525,7 @@ const ACTIONS = {
     dialog(
       "New goal",
       `<label>What do you want to be true at the end?<textarea name="goal" rows="5" required minlength="15" placeholder="Describe the result, not the steps"></textarea></label>
+       ${draftButton("goal")}
        <label>Short name<input name="title" required maxlength="100"/></label>
        <fieldset><legend>Who judges the work</legend>
          <label class="choice"><input type="radio" name="team" value="reviewed" checked/><span>A separate critic<small>${esc(state.config.critic || "Another model")} judges each submission. You decide at the end.</small></span></label>
@@ -472,6 +534,7 @@ const ACTIONS = {
        <label>Project folder<input name="repoPath" value="${esc(state.config.repoPath)}" required/></label>`,
       async (data) => {
         const { runId } = await api("runs", data);
+        finishDraft("goal");
         await load(runId);
       },
       "Start",
@@ -488,6 +551,7 @@ const ACTIONS = {
     try {
       const { applied } = await act("answer", { decisionId: el.dataset.id, choice: el.dataset.choice, note });
       drafts.delete(field.dataset.draft);
+      finishDraft("note", el.dataset.id);
       toast(applied);
     } finally {
       buttons.forEach((b) => (b.disabled = false));
@@ -498,8 +562,8 @@ const ACTIONS = {
   pause: () => dialog("Pause the team", area("reason", "Why? The team will see this.", "", 'placeholder="Optional"'), (d) => act("pause", d), "Pause"),
   retry: (el) => act("retry", { itemId: el.dataset.id }).then(() => toast("Trying again.")),
   explore: (el) =>
-    dialog("Explore an idea", `<p class="muted">Opens a read-only thread in T3 Code. The builder keeps working.</p>${area("text", "What do you want to explore?", el.dataset.text, "required")}`, (d) => act("explore", d).then(() => toast("The thread will appear in T3 Code and under recent news.")), "Open thread"),
-  fresh: () => dialog("Start a different approach", `<p>Every outcome must be proven again and open tasks are parked. Earlier commits stay in Git.</p>${area("reason", "What was wrong with this approach?", "", 'required minlength="5"')}`, (d) => act("fresh-start", d), "Start fresh"),
+    dialog("Explore an idea", `<p class="muted">Opens a read-only thread in T3 Code. The builder keeps working.</p>${area("text", "What do you want to explore?", el.dataset.text, "required")}${draftButton("explore")}`, (d) => act("explore", d).then(() => finishDraft("explore")).then(() => toast("The thread will appear in T3 Code and under recent news.")), "Open thread"),
+  fresh: () => dialog("Start a different approach", `<p>Every outcome must be proven again and open tasks are parked. Earlier commits stay in Git.</p>${area("reason", "What was wrong with this approach?", "", 'required minlength="5"')}${draftButton("fresh")}`, (d) => act("fresh-start", d).then(() => finishDraft("fresh")), "Start fresh"),
   replace: () => dialog("Replace the builder", "<p>Stops the current builder thread and opens a new one. It picks up from the outcomes, tasks and commits recorded here.</p>", () => act("replace-builder"), "Replace"),
   settle: () => act("settle", { settled: true }).then(() => toast("Put away.")),
   reopen: () => act("settle", { settled: false }),
@@ -538,6 +602,25 @@ const ACTIONS = {
     $("#dialog").close();
     await load();
   },
+  draft: async (el) => {
+    const { field } = el.dataset;
+    const decisionId = el.dataset.id || "";
+    const form = el.closest("form");
+    const box = field === "tell" || field === "note" ? $(`[data-draft="${CSS.escape(field === "tell" ? `tell-${state.id}` : `note-${decisionId}`)}"]`) : $(`[name="${DIALOGS[field][1]}"]`, form);
+    el.disabled = true;
+    try {
+      await api("drafts", { field, runId: field === "goal" ? "" : state.id, decisionId, seed: box?.value.trim() || "" });
+      // What was typed stays in the field. The form can be opened again from the draft.
+      if (DIALOGS[field]) $("#dialog").close();
+      toast("A T3 Code thread is opening. When you finish there, the text comes back into this field.");
+      await load();
+    } finally {
+      el.disabled = false;
+    }
+  },
+  "draft-close": (el) => api("drafts/close", { draftId: el.dataset.id }).then(() => load()),
+  "draft-retry": (el) => api("drafts/retry", { draftId: el.dataset.id }).then(() => load()),
+  "draft-form": (el) => ({ goal: () => ACTIONS.new(), explore: () => ACTIONS.explore({ dataset: {} }), fresh: () => ACTIONS.fresh() })[el.dataset.field](),
   copy: (el) => navigator.clipboard.writeText(el.dataset.text).then(() => toast("Copied.")),
   zoom: (el) => {
     const box = $("#dialog");
@@ -572,6 +655,7 @@ document.addEventListener("submit", async (event) => {
   const key = field.dataset.draft;
   try {
     await act("tell", { text });
+    finishDraft("tell");
     // Keep anything typed while it was on its way.
     if ((drafts.get(key) ?? "").trim() === text) {
       drafts.delete(key);

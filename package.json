@@ -1,6 +1,6 @@
 {
   "name": "agent-team-studio",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "A local workbench for one builder, one independent critic and you: agreed outcomes, checked commits and frozen evidence for AI agent work.",
   "type": "module",
   "license": "MIT",
