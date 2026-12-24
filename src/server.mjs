@@ -133,6 +133,12 @@ const ACTIONS = {
   risk: (s, id, b) => s.risk(id, b),
   pause: (s, id, b, actor) => s.pause(id, b, actor),
   "outbox-done": (s, id, b) => s.ackOutbox(id, b),
+  // Lab mode
+  note: (s, id, b) => s.note(id, b),
+  checkpoint: (s, id, b) => s.labCheckpoint(id, b),
+  compare: (s, id, b) => s.compare(id, b),
+  milestone: (s, id, b) => s.milestone(id, b),
+  review: (s, id, b) => s.review(id, b),
   // The rest refuse anything that did not come from the dashboard.
   resume: (s, id, b, actor) => s.resume(id, b, actor),
   tell: (s, id, b, actor) => s.tell(id, b, actor),
@@ -144,6 +150,12 @@ const ACTIONS = {
   settle: (s, id, b, actor) => s.settle(id, b, actor),
   delete: (s, id, b, actor) => s.remove(id, actor),
   seen: (s, id, b, actor) => s.seen(id, b, actor),
+  "lab-record": (s, id, b, actor) => s.labRecord(id, b, actor),
+  "lab-promise": (s, id, b, actor) => s.labPromise(id, b, actor),
+  "lab-retire": (s, id, b, actor) => s.labRetire(id, b, actor),
+  "lab-heldout": (s, id, b, actor) => s.labHeldOut(id, b, actor),
+  "lab-lens-drop": (s, id, b, actor) => s.labDropLens(id, b, actor),
+  "lab-close": (s, id, b, actor) => s.labClose(id, b, actor),
 };
 
 function suspendPc() {
@@ -354,7 +366,11 @@ export function createServer({
         const [, id, action, file] = match.map((part) => part && decodeURIComponent(part));
         if (req.method === "GET") {
           const run = studio.get(id);
-          if (!action) return sendJson(res, 200, detail(studio, run));
+          if (!action) return sendJson(res, 200, detail(studio, run, actor));
+          if (action === "notebook" && run.lab) {
+            res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+            return res.end(studio.notebook(run));
+          }
           if (action === "brief") return sendJson(res, 200, brief(studio, run));
           if (action === "evidence" && file) return sendEvidence(res, run, file);
           throw new StudioError("Not found", 404);
@@ -382,7 +398,7 @@ export function createServer({
 
   /** Evidence is written by agents, so a browser must never run it as part of the dashboard. */
   function sendEvidence(res, run, name) {
-    const known = (run.submissions || []).flatMap((s) => s.artifacts).find((a) => a.file === name);
+    const known = [...(run.submissions || []).flatMap((s) => s.artifacts), ...(run.lab ? studio.labArtifacts(run) : [])].find((a) => a.file === name);
     const file = known && path.join(studio.dir(run), "evidence", known.file);
     if (!file || !fs.existsSync(file)) throw new StudioError("No such evidence", 404);
     const ext = path.extname(name);

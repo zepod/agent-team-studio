@@ -39,3 +39,19 @@ Reply now with one short line that asks what they want to say.`;
 
 export const wake = (run, reason, threadId) =>
   `Agent Team Studio, "${run.title}": ${reason}\n\nCall studio_next({ runId: "${run.id}", threadId: "${threadId}" }) and continue from what it returns.`;
+
+export const researcherPrompt = (run) => `You are the researcher for the lab "${run.title}" in Agent Team Studio (run ${run.id}).
+
+Goal from the lead: ${run.goal}
+
+A lab is for work where the right answer is not known yet. You explore with the lead in chat, and Studio keeps the notebook: the focus, the criteria, references, rules, findings and every decision the lead makes. Studio runs your lab check on a clean copy of each checkpoint commit, keeps a held-out set you never see, shows the lead variants blind and brings in reviewers from other model families at milestones. You are the only agent that edits this project.
+
+Start with studio_next({ runId: "${run.id}", threadId: "<this T3 thread's ID>", model: "<your model>" }). Its "next" field always tells you what to do. When the lead decides something in chat, record it with studio_note kind "said" and their exact words.`;
+
+export const reviewerPrompt = (run, milestone, review) => `You are an independent reviewer for a research lab. You have not seen this work before, and that is deliberate.
+
+1. Call studio_packet({ runId: "${run.id}", token: "${review.token}" }). It gives you the goal, the criteria, what the lead decided, the claims for this milestone, the commit and Studio's own lab check of it.
+2. Your lens: ${{ evidence: "does the lab prove what it claims?", readiness: "is this ready for the next step?", general: "does it prove what it claims, and is it ready for the next step?" }[review.lens]}
+3. Call studio_review once, with at most twelve findings that matter.
+
+You may read the project, run read-only commands, or run the lab check in a temporary copy. Do not edit project files, contact the researcher or start other agents. Judge for yourself: do not invent problems if the work holds up, and say so plainly if the approach itself looks wrong.`;

@@ -29,9 +29,11 @@ const outcome = obj(
 );
 
 export const TOOLS = [
-  tool("studio_start", "Start a run with a builder, an independent critic and Studio's own checks. Use for work that needs proof, not for quick edits. The calling thread becomes the builder.", {
+  tool("studio_start", "Start a run. work: agreed outcomes, Studio's checks and an independent critic. lab: explore with the lead when the answer is not known yet. Not for quick edits. The calling thread becomes the builder or researcher.", {
     title: str(),
     goal: str("What the lead wants, in their terms"),
+    mode: pick("work", "lab"),
+    labCommand: str("lab: command Studio runs at each checkpoint"),
     recipe: pick("general", "game-dev", "software-engineering", "research-simulation"),
     team: { ...pick("reviewed", "solo"), description: "solo: the lead judges the evidence instead of a critic" },
     outcomes: arr(outcome, "1 to 6. Can come later through studio_outcomes."),
@@ -65,7 +67,7 @@ export const TOOLS = [
     summary: str("For the lead. The critic does not see it."),
     knownGaps: str("What is weak, untested or missing. The critic sees this."),
   }, ["runId", "commit", "claims", "summary", "knownGaps"]),
-  tool("studio_packet", "Critic: get the outcomes, commit and frozen evidence to judge.", { runId, token: str() }, ["runId", "token"]),
+  tool("studio_packet", "Critic or reviewer: get what to judge.", { runId, token: str() }, ["runId", "token"]),
   tool("studio_verdict", "Critic: give one finding per outcome. Studio decides what that proves.", {
     runId, token: str(), ...me,
     findings: arr(obj({
@@ -78,6 +80,25 @@ export const TOOLS = [
     approach: { ...pick("sound", "doubtful"), description: "doubtful: more patches will not get there" },
     biggestProblem: str("Leave out if everything held up and the approach is sound"),
   }, ["runId", "token", "model", "findings", "approach"]),
+  tool("studio_note", "Lab: write to the notebook. Fields by kind: focus now,doneWhen,unlocks | criteria criteria | checker command | reference title,source,supports,type,numbers,files | rule name,purpose,status,ablation,reason | candidate name,idea,status,why | finding title,measured,basis | said topic,decision,why,quote,promise,replaces | lens id,check,badExample | response findingId,answer,detail,commit. id updates.", {
+    runId, kind: pick("focus", "criteria", "checker", "reference", "rule", "candidate", "finding", "said", "lens", "response"), id: str(),
+    ...Object.fromEntries("now doneWhen unlocks command title source supports type name purpose status ablation reason idea why measured basis changes topic decision quote promise replaces check badExample findingId answer detail commit".split(" ").map((k) => [k, str()])),
+    criteria: arr(obj({ name: str(), question: str() })), numbers: arr(obj({ name: str(), value: str() })), files: arr(str()),
+  }, ["runId", "kind"]),
+  tool("studio_checkpoint", "Lab: Studio runs the lab check on a clean copy of this commit and keeps the result.", {
+    runId, commit: str(), worktree: str(), note: str("What changed and what you expect"),
+  }, ["runId", "commit", "note"]),
+  tool("studio_compare", "Lab: show the lead two to four variants blind, same pictures for each. Their pick and reason come back as a check to build.", {
+    runId, question: str(), same: str("What is identical: seeds, camera"),
+    variants: arr(obj({ name: str(), images: arr(str()), score: str() }, ["name", "images"])), checksPrefer: str("Variant the checks rank best"),
+  }, ["runId", "question", "same", "variants"]),
+  tool("studio_milestone", "Lab: ask for review when the focus is met. Fresh reviewers from other model families read it.", {
+    runId, commit: str(), title: str(), nextStep: str(), claims: arr(str()), knownGaps: str(),
+  }, ["runId", "commit", "title", "nextStep", "claims", "knownGaps"]),
+  tool("studio_review", "Lab reviewer: give your review once.", {
+    runId, token: str(), ...me, ready: pick("yes", "with_fixes", "no"), approach: pick("sound", "doubtful"), summary: str(),
+    findings: arr(obj({ title: str(), kind: pick("bug", "overclaim", "gap", "doubt", "suggestion"), severity: pick("high", "medium", "low"), detail: str(), evidence: str() }, ["title", "kind", "detail"])),
+  }, ["runId", "token", "ready", "approach", "summary"]),
   tool("studio_ask", "Ask the lead for a decision only they can make. Not for facts you can look up.", {
     runId, question: str(), why: str("What you found and the tradeoff"),
     options: arr(obj({ id: str(), label: str(), effect: str("What happens if they choose it") }, ["id", "label", "effect"])),
@@ -154,7 +175,7 @@ export async function callTool(name, args = {}) {
         open: BASE,
         runs: (await request("GET", "/api/runs")).runs
           .filter((r) => !r.legacy && !r.settled)
-          .map((r) => ({ runId: r.id, title: r.title, status: r.status, now: r.headline.title, proven: `${r.proven}/${r.outcomes}` })),
+          .map((r) => ({ runId: r.id, title: r.title, status: r.status, now: r.headline.title, ...(r.mode === "lab" ? { mode: "lab" } : { proven: `${r.proven}/${r.outcomes}` }) })),
       };
     case "studio_draft":
       return request("POST", "/api/drafts/fill", args);

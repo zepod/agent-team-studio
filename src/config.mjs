@@ -43,6 +43,9 @@ export function loadConfig(file = null) {
     environmentId: orchestrator.environmentId || "",
     builder: model(models.builder || models.generator),
     critic: model(models.critic || models.evaluator),
+    // Lab milestones: one reviewer per model, each with its own lens. Empty means the critic's model.
+    reviewers: (models.reviewers || []).map(model).filter(Boolean),
+    labCommand: raw.lab?.command || "",
     checkCommand: raw.check?.command ?? raw.harness?.verifyCommand ?? "",
     checkMode: raw.check?.mode === "inPlace" ? "inPlace" : "cleanCopy",
     checkInclude: raw.check?.include || [],

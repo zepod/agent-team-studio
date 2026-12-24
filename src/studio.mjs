@@ -6,7 +6,8 @@ import * as checks from "./checks.mjs";
 import { callT3, hasBridge } from "./bridge.mjs";
 import { readJson } from "./config.mjs";
 import { legacyRun } from "./legacy.mjs";
-import { builderPrompt, criticPrompt, draftPrompt, explorePrompt, wake } from "./prompts.mjs";
+import { builderPrompt, criticPrompt, draftPrompt, explorePrompt, researcherPrompt, wake } from "./prompts.mjs";
+import { LAB_KINDS, installLab, newLab } from "./lab.mjs";
 
 export const STAGES = ["core", "reliability", "polish"];
 const MINUTE = 60_000;
@@ -194,6 +195,8 @@ export class Studio extends EventEmitter {
       if (run.legacy) continue;
       const sub = this.current(run);
       if (sub?.status === "checking") setImmediate(() => this.runCheck(run, sub));
+      const cp = run.lab?.checkpoints.at(-1);
+      if (cp?.status === "checking") setImmediate(() => this.runLabCheck(run, cp));
     }
   }
 
@@ -270,6 +273,8 @@ export class Studio extends EventEmitter {
     const recipe = this.recipes[recipeId] || fail(`Unknown recipe. Use one of: ${Object.keys(this.recipes).join(", ")}`);
     const title = text(input.title, "title", { max: 100 });
     const goal = text(input.goal, "goal", { min: 15, max: 4000 });
+    const lab = input.mode === "lab";
+    if (lab && input.outcomes) fail("A lab has no outcomes. It agrees a focus and criteria as it goes.");
     const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "run";
     const run = {
       schema: 2,
@@ -300,19 +305,15 @@ export class Studio extends EventEmitter {
       events: [],
       limits: { rounds: 8 },
     };
+    if (lab) Object.assign(run, { mode: "lab", team: "lab", lab: newLab(), status: "running", agreedAt: now() });
     if (!fs.existsSync(run.repoPath)) fail(`Project folder not found: ${run.repoPath}`);
     run.baseCommit = checks.headOf(run.repoPath);
     this.runs.set(run.id, run);
-    this.event(run, "started", "Goal set", actor === "human" ? "lead" : "builder");
-    if (actor === "human") {
-      this.push(run, "launch_builder", "t3_thread_launch", {
-        title: `Build · ${title}`.slice(0, 120),
-        message: builderPrompt(run),
-        ...this.place(run, this.config.builder),
-      });
-    }
+    this.event(run, "started", lab ? "Lab opened" : "Goal set", actor === "human" ? "lead" : "builder");
+    if (actor === "human") this.launchBuilder(run);
     try {
       if (actor !== "human") this.join(run, "builder", input);
+      if (lab) this.labStart(run, input, actor);
       if (input.outcomes) this.proposeOutcomes(run, input, actor);
       this.save(run);
     } catch (error) {
@@ -321,6 +322,15 @@ export class Studio extends EventEmitter {
     }
     this.dispatch();
     return { runId: run.id, status: run.status, next: this.next(run).next };
+  }
+
+  launchBuilder(run) {
+    const lab = run.mode === "lab";
+    this.push(run, "launch_builder", "t3_thread_launch", {
+      title: `${lab ? "Lab" : "Build"} · ${run.title}`.slice(0, 120),
+      message: lab ? researcherPrompt(run) : builderPrompt(run),
+      ...this.place(run, this.config.builder),
+    });
   }
 
   place(run, model) {
@@ -531,7 +541,7 @@ export class Studio extends EventEmitter {
         fail(`choice must be one of: ${decision.options.map((o) => o.id).join(", ")}`);
       const note = maybe(input.note, "note", 2000);
       if (actor !== "human") {
-        if (!RELAYABLE.has(decision.kind)) fail("The lead has to answer this one in Studio. Give them the link.", 403);
+        if (!RELAYABLE.has(decision.kind) && !decision.relayable) fail("The lead has to answer this one in Studio. Give them the link.", 403);
         if (decision.needsClick) fail(`The lead has to answer this one in Studio: ${decision.needsClick}`, 403);
       }
       if (decision.kind === "judge" && run.submissions.find((s) => s.id === decision.submissionId)?.status !== "review")
@@ -558,6 +568,7 @@ export class Studio extends EventEmitter {
 
   /** Enough state to undo an answer the lead says they never gave. */
   checkpoint(run, decision) {
+    if (decision.kind === "criteria") decision.before = { criteria: structuredClone(run.lab.criteria) };
     if (decision.kind !== "brief") return;
     decision.before = structuredClone({
       status: run.status,
@@ -570,6 +581,7 @@ export class Studio extends EventEmitter {
   }
 
   applyAnswer(run, decision, option, note) {
+    if (run.mode === "lab" && (LAB_KINDS.has(decision.kind) || decision.kind === "question")) return this.labAnswer(run, decision, option, note);
     const said = note ? ` Note: "${note}"` : "";
     const key = `${decision.kind}:${option.id}`;
     const tell = (body) => this.message(run, body, "answer");
@@ -641,8 +653,9 @@ export class Studio extends EventEmitter {
     return this.exclusive(id, () => this.doDispute(id, input));
   }
 
-  doDispute(id, { decisionId }) {
+  doDispute(id, { decisionId, recordId }) {
     const run = this.live(id);
+    if (recordId && run.lab) return this.disputeRecord(run, recordId);
     const decision = run.decisions.find((d) => d.id === decisionId);
     if (!decision || decision.via !== "chat" || decision.status !== "answered") fail("Nothing to undo there.", 409);
     if (decision.before) {
@@ -654,6 +667,8 @@ export class Studio extends EventEmitter {
       if (paused) Object.assign(run, { status: "paused", pausedFrom: decision.before.status });
       this.trimTasks(run);
     }
+    for (const r of run.lab?.record || []) if (r.decisionId === decision.id) r.status = "disputed";
+    if (decision.kind === "criteria" && run.lab) run.lab.criteria = decision.before?.criteria || [];
     Object.assign(decision, { status: "open", disputed: true });
     for (const key of ["choice", "note", "answeredAt", "via", "before"]) delete decision[key];
     this.event(run, "disputed", `You took back a relayed answer: ${decision.title}`, "lead");
@@ -726,6 +741,7 @@ export class Studio extends EventEmitter {
     }
     // The builder now holds the critic's token, so this proof can never count as fully independent.
     if (view.state === "start_critic") this.current(run).startedByBuilder = true;
+    if (view.state === "start_reviewer") for (const ms of run.lab.milestones) for (const r of ms.reviews) if (r.id === view.reviewId) r.startedByBuilder = true;
     for (const m of run.messages) if (m.status === "sent") Object.assign(m, { status: "seen", seenAt: now() });
     this.save(run);
     return view;
@@ -763,6 +779,7 @@ export class Studio extends EventEmitter {
       ...extra,
     });
     const later = this.route() === "none" ? "Call studio_next with waitSeconds 50 until that changes. Studio cannot wake this thread." : "End your turn. Studio wakes you.";
+    if (run.mode === "lab") return this.labNext(run, out, later);
     const board = {
       outcomes: run.outcomes.map((o) => ({
         id: o.id,
@@ -851,6 +868,7 @@ export class Studio extends EventEmitter {
       if (run.status === "paused") fail("The run is paused.", 409);
       const busy = run.tasks.filter((t) => t.status === "active" && t.kind === merged.kind && t.id !== item?.id);
       if (merged.kind === "build") {
+        if (run.mode === "lab") fail("A lab has no build tasks. Set the focus with studio_note and run studio_checkpoint. Scout tasks are fine.", 409);
         if (run.status !== "running") fail("Building starts after the lead agrees the outcomes. Scout tasks are fine now.", 409);
         if (busy.length) fail(`"${busy[0].title}" is already active. Finish or park it first: one build task at a time.`, 409);
         if (!merged.outcomeIds.length) fail("A build task needs outcomeIds: which agreed outcomes does it move?");
@@ -914,6 +932,7 @@ export class Studio extends EventEmitter {
   async submit(id, input) {
     return this.exclusive(id, async () => {
       const run = this.live(id);
+      if (run.mode === "lab") fail("A lab has no submissions. Use studio_checkpoint, and studio_milestone when the focus is met.", 409);
       if (run.status !== "running") fail(`Cannot submit while the run is ${run.status}.`, 409);
       const blocked = this.blocking(run);
       if (blocked && blocked.kind !== "ready") fail(`Waiting for the lead: ${blocked.title}`, 409);
@@ -1131,6 +1150,7 @@ export class Studio extends EventEmitter {
   /** What the critic reads. The builder's own summary stays out so it cannot frame the judgement. */
   async packet(id, { token }) {
     const run = this.live(id);
+    if (run.mode === "lab") return this.labPacket(run, token);
     const sub = this.submissionByToken(run, token);
     sub.openedAt ||= now();
     this.save(run);
@@ -1168,6 +1188,7 @@ export class Studio extends EventEmitter {
   async verdict(id, input) {
     return this.exclusive(id, () => {
       const run = this.live(id);
+      if (run.mode === "lab") fail("This is a lab review. Use studio_review.", 409);
       const sub = this.submissionByToken(run, input.token);
       if (run.status === "paused") fail("The run is paused. Stop here. A fresh critic starts when it resumes.", 409);
       if (!sub.openedAt) fail("Open the packet first with studio_packet.");
@@ -1339,6 +1360,7 @@ export class Studio extends EventEmitter {
 
   changeOutcomes(id, input, actor) {
     const run = this.live(id);
+    if (run.mode === "lab") fail("A lab has no outcomes. Record the focus and criteria with studio_note.", 409);
     if (run.status === "done") fail(FINISHED, 409);
     const decision = this.proposeOutcomes(run, input, actor);
     if (actor !== "human") this.touch(run);
@@ -1541,7 +1563,7 @@ export class Studio extends EventEmitter {
     for (const item of run.outbox)
       if (item.state === "pending" && item.kind !== "interrupt") item.state = item.kind === "wake" ? "cancelled" : "held";
     const sub = this.current(run);
-    const threads = [this.builder(run)?.threadId, ...run.members.filter((m) => m.role === "scout" && !m.leftAt).map((m) => m.threadId), sub?.status === "review" && sub.criticThreadId];
+    const threads = [this.builder(run)?.threadId, ...run.members.filter((m) => m.role === "scout" && !m.leftAt).map((m) => m.threadId), sub?.status === "review" && sub.criticThreadId, ...(run.lab ? this.labThreads(run) : [])];
     for (const threadId of new Set(threads.filter(Boolean)))
       this.push(run, "interrupt", "t3_thread_interrupt", {
         threadId,
@@ -1588,6 +1610,7 @@ export class Studio extends EventEmitter {
     const sub = this.current(run);
     // The pause stopped a critic mid-read, so judge again with a fresh one.
     if (sub?.status === "review" && !critic) this.startJudging(run, sub);
+    if (run.lab) this.labResume(run);
     const member = this.builder(run);
     if (member) member.lastSeenAt = now();
     this.message(run, `Resumed. ${maybe(input.note, "note", 1000) || "Carry on from where you stopped."}`, "answer");
@@ -1620,11 +1643,7 @@ export class Studio extends EventEmitter {
     }
     // The new thread has not read anything the lead said to the old one.
     for (const m of run.messages.slice(-4)) if (m.status === "seen") m.status = "sent";
-    this.push(run, "launch_builder", "t3_thread_launch", {
-      title: `Build · ${run.title}`.slice(0, 120),
-      message: builderPrompt(run),
-      ...this.place(run, this.config.builder),
-    });
+    this.launchBuilder(run);
     this.event(run, "builder_changed", "You asked for a new builder", "lead");
     this.save(run);
     this.dispatch();
@@ -1638,6 +1657,7 @@ export class Studio extends EventEmitter {
 
   freshNow(id, input) {
     const run = this.live(id);
+    if (run.mode === "lab") fail("A lab does not restart. Tell the researcher, or set a new focus with them.", 409);
     if (!run.agreedAt || run.status === "paused") fail("Agree the outcomes and resume first.", 409);
     this.startFresh(run, text(input.reason, "reason", { min: 5, max: 500 }));
     this.save(run);
@@ -1740,6 +1760,8 @@ export class Studio extends EventEmitter {
   /** Studio's own route is starting this critic, so nobody on the team chose who judges. */
   vouch(run, item) {
     if (item.kind === "launch_critic") run.submissions.find((s) => s.id === item.submissionId).launchedByStudio = true;
+    const review = item.kind === "launch_reviewer" && this.reviewOf(run, item);
+    if (review) review.launchedByStudio = true;
   }
 
   offerToBuilder(item) {
@@ -1847,6 +1869,9 @@ export class Studio extends EventEmitter {
     } else if (item.kind === "launch_critic") {
       const sub = run.submissions.find((s) => s.id === item.submissionId);
       if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.config.critic?.model || "" });
+    } else if (item.kind === "launch_reviewer") {
+      const review = this.reviewOf(run, item);
+      if (review && ["launching", "reading"].includes(review.status)) Object.assign(review, { threadId, link: url });
     }
     // It was already on its way when the lead paused, so stop it too.
     if (run.status === "paused" && threadId && item.kind.startsWith("launch_"))
@@ -1903,12 +1928,14 @@ export class Studio extends EventEmitter {
   ackOutbox(id, input) {
     const run = id === DRAFTS ? this.desk : this.get(id);
     const item = run.outbox?.find((i) => i.id === input.itemId) || fail(`No outbox item called ${input.itemId}`, 404);
-    const offered = item.kind === "launch_critic" && ["pending", "failed"].includes(item.state) && this.offerToBuilder(item);
+    const offered = ["launch_critic", "launch_reviewer"].includes(item.kind) && ["pending", "failed"].includes(item.state) && this.offerToBuilder(item);
     if (input.key || !offered) this.needDispatcher(input.key);
     else if (input.ok) {
       // The builder started it, so the token passed through their hands. Say so on the proof.
       const sub = run.submissions.find((s) => s.id === item.submissionId);
       if (sub) sub.startedByBuilder = true;
+      const review = this.reviewOf(run, item);
+      if (review) review.startedByBuilder = true;
     }
     this.confirm(run, item, { ok: input.ok, result: { threadId: input.threadId, link: input.link }, error: input.error });
     this.save(run);
@@ -1933,6 +1960,7 @@ export class Studio extends EventEmitter {
   async tick() {
     for (const run of this.runs.values()) {
       if (run.legacy || run.settled || run.status !== "running") continue;
+      if (run.lab && this.labTick(run)) continue;
       const sub = this.current(run);
       if (sub?.status === "review" && run.team !== "solo") {
         const waiting = this.openDecisions(run).some((d) => ["critic", "judge"].includes(d.kind));
@@ -2006,3 +2034,5 @@ export class Studio extends EventEmitter {
     this.emit("sleep", this.sleep);
   }
 }
+
+installLab(Studio, { StudioError, modelFamily, threadIdOf });

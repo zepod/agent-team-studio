@@ -126,6 +126,12 @@ export async function snapshot(repo, given, evidenceDir) {
   if (!stat.isFile()) throw bad(`Evidence must be a file, not a folder: ${given}`);
   if (!stat.size) throw bad(`Evidence file is empty: ${given}`);
   if (stat.size > MAX_ARTIFACT_BYTES) throw bad(`Evidence file is over 100 MB: ${given}`);
+  return freeze(real, evidenceDir);
+}
+
+/** Copies one file into the evidence folder under its hash. The caller has checked it may. */
+export async function freeze(real, evidenceDir) {
+  const stat = fs.statSync(real);
   fs.mkdirSync(evidenceDir, { recursive: true });
   const ext = path.extname(real).toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 10);
   const temp = path.join(evidenceDir, `.${crypto.randomUUID()}.tmp`);
@@ -149,7 +155,7 @@ function killTree(child) {
     }
 }
 
-export function runCommand(command, cwd, timeoutMs, env = process.env) {
+export function runCommand(command, cwd, timeoutMs, env = process.env, extra = {}) {
   return new Promise((resolve) => {
     // The command runs project code. It must not inherit Studio's or the bridge's credentials.
     const safeEnv = Object.fromEntries(
@@ -161,7 +167,7 @@ export function runCommand(command, cwd, timeoutMs, env = process.env) {
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...safeEnv, CI: "1" },
+      env: { ...safeEnv, ...extra, CI: "1" },
     });
     let output = "";
     let timedOut = false;
@@ -187,7 +193,7 @@ export function runCommand(command, cwd, timeoutMs, env = process.env) {
  * Runs the agreed command against the exact commit. "blocked" means Studio could not
  * run it at all, which is different from the work failing.
  */
-export async function verify({ repo, commit, command, mode = "cleanCopy", worktree, minutes = 30, include = [] }) {
+export async function verify({ repo, commit, command, mode = "cleanCopy", worktree, minutes = 30, include = [], env = {} }) {
   const started = Date.now();
   const finish = (status, output, code = null) => ({
     status,
@@ -225,7 +231,8 @@ export async function verify({ repo, commit, command, mode = "cleanCopy", worktr
         fs.cpSync(from, to, { recursive: true });
       }
     }
-    const result = await runCommand(command, dir, minutes * 60_000);
+    // Lab checks get their own STUDIO_LAB_ paths, which the credential filter would otherwise drop.
+    const result = await runCommand(command, dir, minutes * 60_000, process.env, env);
     if (result.timedOut) return finish("blocked", `${result.output}\nStopped after ${minutes} minutes.`);
     if (result.code === null) return finish("blocked", result.output);
     return finish(result.code === 0 ? "passed" : "failed", result.output, result.code);

@@ -24,7 +24,7 @@ test("the MCP server drives a run and explains failures", async (t) => {
   const ctx = await setup(t);
   const rpc = client(t, ctx.base);
   assert.equal((await rpc("initialize", {})).serverInfo.name, "agent-team-studio");
-  assert.equal((await rpc("tools/list")).tools.length, 15);
+  assert.equal((await rpc("tools/list")).tools.length, 20);
   const use = async (name, args) => {
     const out = await rpc("tools/call", { name, arguments: args });
     return out.isError ? out.content[0].text : JSON.parse(out.content[0].text);

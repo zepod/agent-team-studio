@@ -1,4 +1,5 @@
 import { STAGES, modelFamily } from "./studio.mjs";
+import { totals } from "./lab.mjs";
 
 const MINUTE = 60_000;
 const age = (at) => (at ? Date.now() - Date.parse(at) : Infinity);
@@ -17,6 +18,7 @@ export function duration(ms) {
 export function headline(studio, run) {
   const say = (tone, title, detail = "") => ({ tone, title, detail });
   if (run.legacy) return say("quiet", "Record from an older Studio", "Read only. The team marked its own work in this version, so nothing here counts as independent proof.");
+  if (run.lab) return labHeadline(studio, run, say);
   const proven = run.outcomes.filter((o) => o.status === "proven").length;
   const count = run.agreedAt ? `${proven} of ${run.outcomes.length} outcomes proven` : "";
   if (run.status === "done") return say("good", "Finished", `You accepted ${short(run.acceptedCommit) || "the result"}. ${count}.`);
@@ -42,12 +44,46 @@ export function headline(studio, run) {
   return say("work", task ? task.title : "The builder is choosing the next step", count);
 }
 
+function labHeadline(studio, run, say) {
+  const L = run.lab;
+  const cp = L.checkpoints.findLast((c) => c.status === "done");
+  const t = cp ? totals(cp) : {};
+  const last = cp
+    ? `Last check ${short(cp.commit)}: ${cp.trusted ? "trusted" : "not trusted"}${t.dev ? `, ${t.dev.failed} of ${t.dev.runs} runs missed` : ""}${t.heldOut ? `, ${t.heldOut.failed} of ${t.heldOut.runs} held-out runs missed` : ""}.`
+    : "No lab check has run yet.";
+  if (run.status === "done") return say("good", "Lab closed", L.summary || last);
+  if (run.status === "paused") return say("wait", "Paused", run.pausedReason);
+  const open = studio.openDecisions(run);
+  const first = open.find((d) => d.blocking) || open.find((d) => d.kind === "milestone") || open.find((d) => d.kind === "compare") || open[0];
+  if (first) {
+    const title = { milestone: "A milestone is ready for you", compare: "Pick by eye: a blind comparison is waiting", criteria: "Agree how ideas are judged", checker: "Agree the lab check", reviewer: "A reviewer has gone quiet" }[first.kind] || "Waiting for your decision";
+    return say("you", title, first.title);
+  }
+  const stuck = run.outbox.find((i) => i.state === "failed");
+  if (stuck) return say("bad", "Studio could not reach T3 Code", stuck.error);
+  const builder = studio.builder(run);
+  if (studio.silent(run)) return say("bad", "The researcher has gone quiet", `No sign of life for ${duration(age(builder.lastSeenAt))}, even after a reminder.`);
+  if (!builder && studio.route() === "none") return say("you", "Start a researcher thread", "Studio cannot open T3 threads by itself right now.");
+  if (!builder) return say("work", "Starting the researcher", "Waiting for its thread to check in.");
+  const running = L.checkpoints.at(-1);
+  if (running?.status === "checking") return say("work", `Running the lab check on ${short(running.commit)}`, last);
+  const broken = L.promises.find((p) => p.status === "broken");
+  if (broken) return say("bad", "A promise broke", `"${broken.text}"${broken.value ? `, now ${broken.value}` : ""}. The researcher must fix it or ask you to give it up.`);
+  const ms = studio.activeMilestone(run);
+  if (ms) return say("work", { reviewing: "Reviewers are reading the milestone", responding: "The researcher is answering the reviewers", recheck: "Checking the fixes from review" }[ms.status] || "Milestone in review", ms.title);
+  if (running && running.status !== "done") return say("bad", "The lab check did not run", "The researcher has been told to fix it.");
+  if (cp && !cp.trusted) return say("wait", "The checker is not trusted yet", cp.untrustedWhy);
+  if (!L.focus) return say("work", "The researcher is framing the lab", "Talk it through in chat: what is this stage for, and how will you know?");
+  return say("work", L.focus.now, last);
+}
+
 export const summary = (studio, run) => ({
   id: run.id,
   title: run.title,
   status: run.status,
   settled: run.settled,
   legacy: Boolean(run.legacy),
+  mode: run.mode || "work",
   updatedAt: run.updatedAt,
   headline: headline(studio, run),
   needsYou: run.legacy || run.settled || ["paused", "done"].includes(run.status) ? 0 : studio.openDecisions(run).length,
@@ -56,9 +92,9 @@ export const summary = (studio, run) => ({
 });
 
 /** Everything the dashboard shows. Tokens and thread instructions are left out. */
-export function detail(studio, run) {
+export function detail(studio, run, actor = "human") {
   if (run.legacy) return { ...run, headline: headline(studio, run) };
-  const { outbox, submissions, decisions, ...rest } = run;
+  const { outbox, submissions, decisions, lab, ...rest } = run;
   const weakReason = (proof) => {
     if (!proof?.weak) return "";
     const review = run.reviews.find((r) => r.id === proof.reviewId);
@@ -74,9 +110,10 @@ export function detail(studio, run) {
     outcomes: run.outcomes.map((o) => ({ ...o, locked: !studio.stageOpen(run, o.stage), weakReason: weakReason(o.proof) })),
     submissions: submissions.filter((s, i) => i >= submissions.length - 12 || run.outcomes.some((o) => o.proof?.submissionId === s.id)).map(({ token, key, ...s }) => s),
     decisions: decisions
-      .filter((d) => d.status === "open" || d.status === "answered")
+      .filter((d) => d.status === "open" || d.status === "answered" || d.kind === "compare")
       .slice(-30)
-      .map(({ before, ...d }) => d),
+      .map(({ before, ...d }) => blind(d)),
+    ...(lab && { lab: labView(lab, actor) }),
     events: run.events.slice(-150),
     unlockedStages: STAGES.filter((s) => studio.stageOpen(run, s)),
     delivery: {
@@ -92,9 +129,41 @@ export function detail(studio, run) {
   };
 }
 
+/** A comparison stays blind until the lead picks: no names, scores or the checks' favourite. */
+function blind(d) {
+  if (d.kind !== "compare" || d.revealed) return d;
+  const { checksPrefer, ...rest } = d;
+  return { ...rest, variants: d.variants.map(({ letter, artifacts }) => ({ letter, artifacts })) };
+}
+
+function labView(lab, actor) {
+  const { heldOut, seq, ...rest } = lab;
+  return {
+    ...rest,
+    // The held-out seeds are for the lead's eyes only.
+    heldOut: actor === "human" ? heldOut : heldOut.map(() => "hidden"),
+    milestones: lab.milestones.map((m) => ({ ...m, reviews: m.reviews.map(({ token, ...r }) => r) })),
+  };
+}
+
 /** What an agent gets from studio_status: compact, and never the whole run. */
 export function brief(studio, run) {
   if (run.legacy) return { runId: run.id, title: run.title, record: true, note: "Made by an older Studio. Read only." };
+  if (run.lab)
+    return {
+      runId: run.id,
+      mode: "lab",
+      title: run.title,
+      goal: run.goal,
+      status: run.status,
+      now: headline(studio, run).title,
+      lab: studio.labState(run),
+      invariants: run.invariants,
+      waitingForLead: studio.openDecisions(run).map((d) => ({ id: d.id, kind: d.kind, title: d.title })),
+      leadSaid: studio.said(run),
+      risks: run.risks.filter((r) => r.status !== "resolved").map(({ id, title, plan, status }) => ({ id, title, plan, status })),
+      members: run.members.filter((m) => !m.leftAt).map(({ role, threadId, model }) => ({ role, threadId, model })),
+    };
   return {
     runId: run.id,
     title: run.title,

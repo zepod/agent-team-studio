@@ -309,7 +309,8 @@ test("replies stay small on a long run", async (t) => {
   assert.ok((await ctx.agent(`${url}/report`, { text: "Short" })).bytes < 200);
   assert.ok((await ctx.agent(`${url}/next`, { threadId: "builder-1" })).bytes < 2500);
   assert.ok((await ctx.agent(`${url}/brief`)).bytes < 5000);
-  assert.ok(JSON.stringify(TOOLS).length < 9500);
+  // Lab mode added five tools. Every agent pays for these in context, so keep them terse.
+  assert.ok(JSON.stringify(TOOLS).length < 14000);
 });
 
 test("only this machine is local, whatever the Host header says", async (t) => {
