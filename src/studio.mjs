@@ -891,6 +891,7 @@ export class Studio extends EventEmitter {
       mode: sub.commit ? this.config.checkMode : "inPlace",
       worktree: sub.worktree,
       minutes: this.config.checkMinutes,
+      include: this.config.checkInclude,
     });
     return this.exclusive(run.id, () => {
       if (sub.status !== "checking") return;

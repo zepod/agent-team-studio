@@ -86,6 +86,16 @@ test("a failing check never reaches the critic", async (t) => {
   assert.equal(ctx.git("worktree", "list").split("\n").length, 1, "the clean copy is removed");
 });
 
+test("a check can use declared files that Git does not hold", async (t) => {
+  const ctx = await setup(t, { config: { checkCommand: 'node -e "require(\'fs\').readFileSync(\'data/local.csv\')"', checkInclude: ["data/local.csv"] } });
+  const { run, url } = await agreed(ctx);
+  assert.equal((await submit(ctx, url, run)).status, "check_blocked");
+  fs.mkdirSync(path.join(ctx.repo, "data"));
+  fs.writeFileSync(path.join(ctx.repo, "data/local.csv"), "1");
+  fs.writeFileSync(path.join(ctx.repo, ".git/info/exclude"), "data/");
+  assert.equal((await submit(ctx, url, run)).status, "review");
+});
+
 test("the critic reads cold, from another thread, and must cite evidence", async (t) => {
   const ctx = await setup(t, { env: { STUDIO_WEBHOOK_URL: "http://127.0.0.1:9/hook" } });
   const { run, url } = await agreed(ctx);

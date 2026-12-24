@@ -45,6 +45,7 @@ export function loadConfig(file = null) {
     critic: model(models.critic || models.evaluator),
     checkCommand: raw.check?.command ?? raw.harness?.verifyCommand ?? "",
     checkMode: raw.check?.mode === "inPlace" ? "inPlace" : "cleanCopy",
+    checkInclude: raw.check?.include || [],
     checkMinutes: Number(raw.check?.timeoutMinutes) || 30,
     invariants: raw.invariants || raw.harness?.invariants || [],
   };

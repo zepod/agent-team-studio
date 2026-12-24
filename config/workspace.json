@@ -9,6 +9,6 @@
       "critic": { "instanceId": "codex", "model": "gpt-5", "options": {} }
     }
   },
-  "check": { "command": "", "mode": "cleanCopy", "timeoutMinutes": 30 },
+  "check": { "command": "", "mode": "cleanCopy", "include": [], "timeoutMinutes": 30 },
   "invariants": []
 }

@@ -39,6 +39,7 @@ Then tell an agent: *"Use Agent Team Studio for this."* It calls `studio_start` 
 | `orchestrator.models.builder`, `critic` | `instanceId`, `model` and `options`. Use two different model families. |
 | `check.command` | Default agreed check. Zero exit means pass. |
 | `check.mode` | `cleanCopy` runs in a temporary checkout of the commit. `inPlace` runs in the builder's worktree, which must be clean and on that commit. Use it when the check needs files Git does not hold. |
+| `check.include` | Files or folders that Git ignores but the check needs, such as exported data. Copied into the clean copy from the project folder. |
 | `check.timeoutMinutes` | Default 30 |
 | `invariants` | Things that must stay true in every goal |
 

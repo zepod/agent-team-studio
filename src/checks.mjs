@@ -170,7 +170,7 @@ export function runCommand(command, cwd, timeoutMs, env = process.env) {
  * Runs the agreed command against the exact commit. "blocked" means Studio could not
  * run it at all, which is different from the work failing.
  */
-export async function verify({ repo, commit, command, mode = "cleanCopy", worktree, minutes = 30 }) {
+export async function verify({ repo, commit, command, mode = "cleanCopy", worktree, minutes = 30, include = [] }) {
   const started = Date.now();
   const finish = (status, output, code = null) => ({
     status,
@@ -199,6 +199,14 @@ export async function verify({ repo, commit, command, mode = "cleanCopy", worktr
         timeout: 600_000,
       });
       dir = copy;
+      // Declared inputs that Git does not hold, such as exported data.
+      for (const file of include) {
+        const from = path.resolve(repo, file);
+        const to = path.resolve(copy, file);
+        if (path.relative(copy, to).startsWith("..")) return finish("blocked", `check.include must stay inside the project: ${file}`);
+        if (!fs.existsSync(from)) return finish("blocked", `The check needs ${file}, which is missing from ${repo}.`);
+        fs.cpSync(from, to, { recursive: true });
+      }
     }
     const result = await runCommand(command, dir, minutes * 60_000);
     if (result.timedOut) return finish("blocked", `${result.output}\nStopped after ${minutes} minutes.`);
