@@ -50,6 +50,24 @@ Then tell an agent: *"Use Agent Team Studio for this."* It calls `studio_start` 
 
 Clean copies skip Git LFS downloads. Use `inPlace` if the check needs LFS files.
 
+### More than one project
+
+Each entry in `projects` is a project folder with its own settings. It takes the same keys as the workspace (`name`, `repoPath`, `orchestrator`, `check`, `lab`, `invariants`). A run uses the project whose `repoPath` matches the folder it works in; any other folder uses the workspace settings.
+
+A project inherits only `environmentId` and the models from the workspace. Its T3 project, check command and invariants are its own, so one project's rules never reach another's goals.
+
+```json
+"projects": [
+  {
+    "name": "Reader app",
+    "repoPath": "C:\\Projects\\reader",
+    "orchestrator": { "projectId": "t3-project-id" },
+    "check": { "command": "gradlew.bat test", "timeoutMinutes": 40 },
+    "invariants": ["British English throughout"]
+  }
+]
+```
+
 ## How Studio reaches T3 Code
 
 Studio keeps an outbox of T3 calls it needs, such as starting a critic, waking the builder or interrupting a thread. It uses the first route that works:

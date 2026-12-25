@@ -145,14 +145,14 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
     },
 
     labStart(run, input, actor) {
-      const usual = this.config.labCommand || "";
+      const usual = this.cfg(run).labCommand || "";
       const asked = input.labCommand === undefined ? usual : maybe(input.labCommand, "labCommand", 500);
       if (actor === "human" || asked === usual) run.lab.command = asked;
       else this.proposeChecker(run, asked);
     },
 
     proposeChecker(run, command) {
-      const usual = this.config.labCommand || "";
+      const usual = this.cfg(run).labCommand || "";
       this.replaceDecisions(run, ["checker"]);
       if (command === usual && command) {
         run.lab.command = command;
@@ -520,10 +520,10 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
         repo: run.repoPath,
         commit: cp.commit,
         command: cp.command,
-        mode: this.config.checkMode,
+        mode: this.cfg(run).checkMode,
         worktree: cp.worktree,
-        minutes: this.config.checkMinutes,
-        include: this.config.checkInclude,
+        minutes: this.cfg(run).checkMinutes,
+        include: this.cfg(run).checkInclude,
         env: { STUDIO_LAB_OUT: out, STUDIO_LAB_REPORT: reportFile, STUDIO_LAB_HELDOUT: run.lab.heldOut.join(",") },
       });
       let report = null;
@@ -716,7 +716,7 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
           status: "reviewing",
           reviews: [],
         };
-        const models = this.config.reviewers?.length ? this.config.reviewers : [this.config.critic || null];
+        const models = this.cfg(run).reviewers?.length ? this.cfg(run).reviewers : [this.cfg(run).critic || null];
         const lenses = models.length === 1 ? ["general"] : ["evidence", "readiness", ...models.slice(2).map(() => "general")];
         ms.reviews = models.map((m, i) => ({ id: `${ms.id}-r${i + 1}`, lens: lenses[i], model: m?.model || "", status: "launching", token: token(), launchedAt: now() }));
         L.milestones.push(ms);
@@ -954,7 +954,7 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
           if (ms?.status !== "reviewing") return;
           const quiet = ms.reviews.filter((r) => ["launching", "reading"].includes(r.status));
           if (option.id === "relaunch") {
-            const models = this.config.reviewers?.length ? this.config.reviewers : [this.config.critic || null];
+            const models = this.cfg(run).reviewers?.length ? this.cfg(run).reviewers : [this.cfg(run).critic || null];
             for (const r of quiet) this.launchReviewer(run, ms, r, models[ms.reviews.indexOf(r)] || null);
           } else {
             for (const r of quiet) Object.assign(r, { status: "dropped", token: token() });
@@ -1074,7 +1074,7 @@ export function installLab(Studio, { StudioError, modelFamily, threadIdOf }) {
     labResume(run) {
       const ms = this.activeMilestone(run);
       if (ms?.status !== "reviewing") return;
-      const models = this.config.reviewers?.length ? this.config.reviewers : [this.config.critic || null];
+      const models = this.cfg(run).reviewers?.length ? this.cfg(run).reviewers : [this.cfg(run).critic || null];
       const queued = new Set(run.outbox.filter((i) => i.kind === "launch_reviewer" && i.state === "pending").map((i) => i.reviewId));
       for (const [i, r] of ms.reviews.entries()) if (["launching", "reading"].includes(r.status) && !queued.has(r.id)) this.launchReviewer(run, ms, r, models[i] || null);
     },

@@ -34,17 +34,25 @@ export function loadConfig(file = null) {
     process.env.STUDIO_CONFIG ||
     (fs.existsSync(local) ? local : path.join(ROOT, "config", "workspace.json"));
   const raw = readJson(target);
+  const workspace = settings(raw);
+  // Other project folders, each with its own T3 project, check and rules. A run uses the one whose folder it works in.
+  workspace.projects = (raw.projects || []).map((p) => settings(p, workspace));
+  return workspace;
+}
+
+/** One workspace or project. A project inherits only the environment and models; its check, rules and T3 project are its own. */
+function settings(raw, base = null) {
   const orchestrator = raw.orchestrator || {};
   const models = orchestrator.models || {};
   return {
     name: raw.name || "Workspace",
     repoPath: path.resolve(ROOT, raw.repoPath || "."),
     projectId: orchestrator.projectId || "",
-    environmentId: orchestrator.environmentId || "",
-    builder: model(models.builder || models.generator),
-    critic: model(models.critic || models.evaluator),
+    environmentId: orchestrator.environmentId || base?.environmentId || "",
+    builder: model(models.builder || models.generator) || base?.builder || null,
+    critic: model(models.critic || models.evaluator) || base?.critic || null,
     // Lab milestones: one reviewer per model, each with its own lens. Empty means the critic's model.
-    reviewers: (models.reviewers || []).map(model).filter(Boolean),
+    reviewers: models.reviewers ? models.reviewers.map(model).filter(Boolean) : base?.reviewers || [],
     labCommand: raw.lab?.command || "",
     checkCommand: raw.check?.command ?? raw.harness?.verifyCommand ?? "",
     checkMode: raw.check?.mode === "inPlace" ? "inPlace" : "cleanCopy",
@@ -52,6 +60,14 @@ export function loadConfig(file = null) {
     checkMinutes: Number(raw.check?.timeoutMinutes) || 30,
     invariants: raw.invariants || raw.harness?.invariants || [],
   };
+}
+
+const samePath = (a, b) => path.relative(path.resolve(a), path.resolve(b)) === "";
+
+/** The settings for a project folder: a matching project, else the workspace itself. */
+export function settingsFor(config, repoPath) {
+  if (!repoPath) return config;
+  return (config.projects || []).find((p) => samePath(p.repoPath, repoPath)) || config;
 }
 
 export function loadRecipes(dir = path.join(ROOT, "templates")) {

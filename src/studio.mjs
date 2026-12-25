@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as checks from "./checks.mjs";
 import { callT3, hasBridge } from "./bridge.mjs";
-import { readJson } from "./config.mjs";
+import { readJson, settingsFor } from "./config.mjs";
 import { legacyRun } from "./legacy.mjs";
 import { builderPrompt, criticPrompt, draftPrompt, explorePrompt, researcherPrompt, wake } from "./prompts.mjs";
 import { LAB_KINDS, installLab, newLab } from "./lab.mjs";
@@ -275,6 +275,8 @@ export class Studio extends EventEmitter {
     const goal = text(input.goal, "goal", { min: 15, max: 4000 });
     const lab = input.mode === "lab";
     if (lab && input.outcomes) fail("A lab has no outcomes. It agrees a focus and criteria as it goes.");
+    const repoPath = path.resolve(maybe(input.repoPath, "repoPath", 400) || this.config.repoPath);
+    const settings = settingsFor(this.config, repoPath);
     const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "run";
     const run = {
       schema: 2,
@@ -283,9 +285,9 @@ export class Studio extends EventEmitter {
       goal,
       recipe: recipeId,
       team: input.team === "solo" ? "solo" : "reviewed",
-      repoPath: path.resolve(maybe(input.repoPath, "repoPath", 400) || this.config.repoPath),
-      checkCommand: this.config.checkCommand || "",
-      invariants: [...new Set([...(recipe.invariants || []), ...this.config.invariants])],
+      repoPath,
+      checkCommand: settings.checkCommand || "",
+      invariants: [...new Set([...(recipe.invariants || []), ...settings.invariants])],
       status: "agreeing",
       settled: false,
       createdAt: now(),
@@ -329,14 +331,20 @@ export class Studio extends EventEmitter {
     this.push(run, "launch_builder", "t3_thread_launch", {
       title: `${lab ? "Lab" : "Build"} · ${run.title}`.slice(0, 120),
       message: lab ? researcherPrompt(run) : builderPrompt(run),
-      ...this.place(run, this.config.builder),
+      ...this.place(run, this.cfg(run).builder),
     });
   }
 
+  /** Settings for the run's project folder, or the workspace's when it has none of its own. */
+  cfg(run) {
+    return settingsFor(this.config, run?.repoPath);
+  }
+
   place(run, model) {
+    const { projectId, environmentId } = this.cfg(run);
     return {
-      ...(this.config.projectId && { projectId: this.config.projectId }),
-      ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+      ...(projectId && { projectId }),
+      ...(environmentId && { environmentId }),
       ...(model && { modelSelection: model }),
     };
   }
@@ -362,8 +370,8 @@ export class Studio extends EventEmitter {
     }
     if (id) member.threadId = id;
     if (link) member.link = link;
-    if (!member.link && id && this.config.environmentId)
-      member.link = `t3-thread://v2/${this.config.environmentId}/${encodeURIComponent(id)}`;
+    if (!member.link && id && this.cfg(run).environmentId)
+      member.link = `t3-thread://v2/${this.cfg(run).environmentId}/${encodeURIComponent(id)}`;
     if (model) member.model = model;
     member.lastSeenAt = now();
     delete member.nudgedAt;
@@ -397,13 +405,13 @@ export class Studio extends EventEmitter {
     const outcomes = this.parseOutcomes(input.outcomes);
     const checkCommand =
       input.checkCommand === undefined ? run.checkCommand : maybe(input.checkCommand, "checkCommand", 500);
-    const usual = this.config.checkCommand || "";
+    const usual = this.cfg(run).checkCommand || "";
     const proposal = { outcomes, checkCommand, team: run.team, repoPath: run.repoPath, ...(checkCommand !== usual && { usualCheck: usual }) };
     if (outcomes.some((o) => o.judgedBy === "check") && !checkCommand) fail("An outcome judged by the check needs a checkCommand.");
     const needsClick =
       checkCommand && checkCommand !== usual ? "it lets Studio run a new command on this PC."
       : checkCommand !== usual ? "it drops the usual check."
-      : path.relative(run.repoPath, this.config.repoPath) ? "it works in a different project folder."
+      : path.relative(run.repoPath, this.cfg(run).repoPath) ? "it works in a different project folder."
       : "";
     const reason =
       run.agreedAt && actor !== "human" ? text(input.reason, "reason (why the agreed outcomes should change)", { min: 15, max: 500 }) : "";
@@ -1063,10 +1071,10 @@ export class Studio extends EventEmitter {
       repo: run.repoPath,
       commit: sub.commit,
       command: run.checkCommand,
-      mode: sub.commit ? this.config.checkMode : "inPlace",
+      mode: sub.commit ? this.cfg(run).checkMode : "inPlace",
       worktree: sub.worktree,
-      minutes: this.config.checkMinutes,
-      include: this.config.checkInclude,
+      minutes: this.cfg(run).checkMinutes,
+      include: this.cfg(run).checkInclude,
     });
     return this.exclusive(run.id, () => {
       if (sub.status !== "checking" || this.runs.get(run.id) !== run) return;
@@ -1121,7 +1129,7 @@ export class Studio extends EventEmitter {
     this.push(run, "launch_critic", "t3_thread_launch", {
       title: `Critic · ${run.title} · ${sub.id}`.slice(0, 120),
       message: criticPrompt(run, sub),
-      ...this.place(run, this.config.critic),
+      ...this.place(run, this.cfg(run).critic),
     }, { submissionId: sub.id });
   }
 
@@ -1431,7 +1439,7 @@ export class Studio extends EventEmitter {
     this.push(run, "explore", "t3_thread_launch", {
       title: `Explore · ${idea.split("\n")[0]}`.slice(0, 100),
       message: explorePrompt(run, idea),
-      ...this.place(run, this.config.builder),
+      ...this.place(run, this.cfg(run).builder),
     });
     this.save(run);
     this.dispatch();
@@ -1498,11 +1506,11 @@ export class Studio extends EventEmitter {
       if (decision.detail) lines.push(`The decision: ${decision.detail}`);
       lines.push(`Its options:\n${decision.options.map((o) => `- ${o.label}: ${o.effect}${o.needsText ? " (needs the note)" : ""}`).join("\n")}`);
     }
-    if (field === "goal") lines.push(`Project folder: ${this.config.repoPath}`);
+    if (field === "goal") lines.push(`Project folder: ${this.cfg(run).repoPath}`);
     this.push(desk, "draft", "t3_thread_launch", {
       title: `Draft · ${draft.label}${run ? ` · ${run.title}` : ""}`.slice(0, 100),
       message: draftPrompt(draft, what, lines.join("\n\n")),
-      ...this.place(null, this.config.builder),
+      ...this.place(run, this.cfg(run).builder),
     }, { draftId: draft.id });
     this.save(desk);
     this.dispatch();
@@ -1567,7 +1575,7 @@ export class Studio extends EventEmitter {
     for (const threadId of new Set(threads.filter(Boolean)))
       this.push(run, "interrupt", "t3_thread_interrupt", {
         threadId,
-        ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+        ...(this.cfg(run).environmentId && { environmentId: this.cfg(run).environmentId }),
         stop: true,
         reason: `Paused in Agent Team Studio: ${reason}`,
       });
@@ -1633,7 +1641,7 @@ export class Studio extends EventEmitter {
       if (member.threadId)
         this.push(run, "interrupt", "t3_thread_interrupt", {
           threadId: member.threadId,
-          ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+          ...(this.cfg(run).environmentId && { environmentId: this.cfg(run).environmentId }),
           stop: true,
           reason: "A new builder takes over in Agent Team Studio",
         });
@@ -1747,7 +1755,7 @@ export class Studio extends EventEmitter {
     }
     this.push(run, "wake", "t3_thread_send", {
       threadId: member.threadId,
-      ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+      ...(this.cfg(run).environmentId && { environmentId: this.cfg(run).environmentId }),
       mode: "auto",
       message: body,
     }, { reasons, notBefore });
@@ -1865,10 +1873,10 @@ export class Studio extends EventEmitter {
     const url = String(link).match(/t3-thread:\/\/[^)\s]+/)?.[0] || "";
     const threadId = threadIdOf(result.threadId || result.thread?.threadId || url);
     if (item.kind === "launch_builder" && threadId) {
-      if (!this.builder(run)?.threadId) this.join(run, "builder", { threadId, link: url, model: this.config.builder?.model });
+      if (!this.builder(run)?.threadId) this.join(run, "builder", { threadId, link: url, model: this.cfg(run).builder?.model });
     } else if (item.kind === "launch_critic") {
       const sub = run.submissions.find((s) => s.id === item.submissionId);
-      if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.config.critic?.model || "" });
+      if (sub) Object.assign(sub, { criticThreadId: threadId, criticLink: url, criticModel: this.cfg(run).critic?.model || "" });
     } else if (item.kind === "launch_reviewer") {
       const review = this.reviewOf(run, item);
       if (review && ["launching", "reading"].includes(review.status)) Object.assign(review, { threadId, link: url });
@@ -1877,7 +1885,7 @@ export class Studio extends EventEmitter {
     if (run.status === "paused" && threadId && item.kind.startsWith("launch_"))
       this.push(run, "interrupt", "t3_thread_interrupt", {
         threadId,
-        ...(this.config.environmentId && { environmentId: this.config.environmentId }),
+        ...(this.cfg(run).environmentId && { environmentId: this.cfg(run).environmentId }),
         stop: true,
         reason: "Paused in Agent Team Studio",
       });
