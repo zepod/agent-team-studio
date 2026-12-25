@@ -342,7 +342,7 @@ function tile(label, held, total, tone = "") {
 }
 
 /** Each checkpoint as a pair of bars: development and held-out pass rate. */
-function history(checkpoints) {
+function checkHistory(checkpoints) {
   const done = checkpoints.filter((c) => c.status !== "checking").slice(-24);
   if (done.length < 2) return "";
   return `<div class="history" role="img" aria-label="Pass rate per lab check">${done
@@ -407,7 +407,7 @@ function renderLab() {
      </div>
      <section class="lab-block"><div class="heading"><h2>Lab check ${trust}</h2><span class="muted">${running ? `Running on ${commit(running.commit)}…` : last ? `${esc(last.id)} · ${commit(last.commit)} · ${ago(last.at)}` : L.command ? "Not run yet" : "No command agreed"}</span></div>
        ${last?.status === "done" ? scoreboard(last, true) : last ? `<pre>${esc(last.tail)}</pre>` : ""}
-       ${history(L.checkpoints)}
+       ${checkHistory(L.checkpoints)}
        <div class="row"><span class="chip ${L.heldOut.length ? "" : "warn"}">${L.heldOut.length ? `${L.heldOut.length} held-out seeds, hidden` : "No held-out set"}</span>${add("lab-heldout", L.heldOut.length ? "Change" : "Set one")}</div>
      </section>
      <div class="lab-grid">
